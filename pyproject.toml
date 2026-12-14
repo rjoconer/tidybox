@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tidybox"
+version = "0.1.0"
+description = "Cross-platform smart file organizer and SHA-256 deduplicator CLI with rollback support."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "pyyaml>=6.0.1",
+]
+
+[project.scripts]
+tidybox = "tidybox.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["tidybox*"]

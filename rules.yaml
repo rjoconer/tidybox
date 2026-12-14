@@ -1,0 +1,52 @@
+categories:
+  Documents:
+    - .pdf
+    - .doc
+    - .docx
+    - .txt
+    - .md
+    - .xlsx
+    - .csv
+    - .pptx
+  Images:
+    - .jpg
+    - .jpeg
+    - .png
+    - .gif
+    - .webp
+    - .svg
+    - .heic
+  Videos:
+    - .mp4
+    - .mov
+    - .mkv
+    - .avi
+    - .webm
+  Audio:
+    - .mp3
+    - .wav
+    - .flac
+    - .m4a
+    - .aac
+  Archives:
+    - .zip
+    - .tar
+    - .gz
+    - .rar
+    - .7z
+  Installers:
+    - .dmg
+    - .pkg
+    - .exe
+    - .msi
+    - .deb
+  Code:
+    - .py
+    - .js
+    - .ts
+    - .html
+    - .css
+    - .json
+    - .yaml
+    - .yml
+    - .sql
