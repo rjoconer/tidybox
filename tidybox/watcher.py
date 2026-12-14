@@ -10,6 +10,9 @@ from typing import Callable, Optional
 
 from tidybox.core import organize_directory, parse_date_bound
 
+_EMPTY_SCAN_CACHE: dict[tuple[object, ...], int] = {}
+_MTIME_SETTLE_NS = 2_000_000_000
+
 
 def _escape_applescript(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
@@ -118,11 +121,45 @@ def run_watch_cycle(
     if end_dt is not None and current_dt > end_dt:
         return "after_window"
 
+    resolved_target = target_dir.resolve()
+    resolved_dest = dest_dir.resolve() if dest_dir is not None else None
+    cache_key: Optional[tuple[object, ...]] = None
+    target_mtime_ns: Optional[int] = None
+
+    if not recursive and resolved_target.is_dir():
+        try:
+            target_mtime_ns = resolved_target.stat().st_mtime_ns
+            resolved_cfg = config_path.resolve() if config_path is not None else None
+            cfg_mtime_ns = (
+                resolved_cfg.stat().st_mtime_ns
+                if resolved_cfg is not None and resolved_cfg.exists()
+                else None
+            )
+            cache_key = (
+                str(resolved_target),
+                str(resolved_dest) if resolved_dest is not None else None,
+                str(resolved_cfg) if resolved_cfg is not None else None,
+                cfg_mtime_ns,
+                dated,
+                date_by,
+                str(file_from) if file_from is not None else None,
+                str(file_to) if file_to is not None else None,
+            )
+            cached_mtime = _EMPTY_SCAN_CACHE.get(cache_key)
+            if (
+                cached_mtime is not None
+                and cached_mtime == target_mtime_ns
+                and (time.time_ns() - target_mtime_ns) > _MTIME_SETTLE_NS
+            ):
+                return "empty"
+        except OSError:
+            cache_key = None
+
     planned = organize_directory(
-        target_dir,
+        resolved_target,
         config_path=config_path,
         dry_run=True,
-        dest_dir=dest_dir,
+        dest_dir=resolved_dest,
         dated=dated,
         date_by=date_by,
         file_from=file_from,
@@ -130,14 +167,19 @@ def run_watch_cycle(
         recursive=recursive,
     )
     if not planned:
+        if cache_key is not None and target_mtime_ns is not None:
+            _EMPTY_SCAN_CACHE[cache_key] = target_mtime_ns
         return "empty"
 
-    if _call_prompt(prompt_fn, target_dir.resolve(), len(planned), dest_dir):
+    if cache_key is not None:
+        _EMPTY_SCAN_CACHE.pop(cache_key, None)
+
+    if _call_prompt(prompt_fn, resolved_target, len(planned), resolved_dest):
         organize_directory(
-            target_dir,
+            resolved_target,
             config_path=config_path,
             dry_run=False,
-            dest_dir=dest_dir,
+            dest_dir=resolved_dest,
             dated=dated,
             date_by=date_by,
             file_from=file_from,

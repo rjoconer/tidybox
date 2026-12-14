@@ -10,12 +10,7 @@ from typing import Callable, Optional
 import pystray
 from PIL import Image, ImageDraw
 
-from tidybox.core import (
-    find_duplicates,
-    parse_date_bound,
-    quarantine_duplicates,
-    undo_last_transaction,
-)
+from tidybox.core import parse_date_bound, undo_last_transaction
 from tidybox.watcher import run_watch_cycle
 
 PREFS_PATH = Path.home() / ".tidybox_prefs.json"
@@ -169,12 +164,12 @@ def _pick_folder(prompt_text: str, initial_dir: Optional[Path] = None) -> Option
 
 
 def _create_tray_icon() -> Image.Image:
-    """Generate a clean 64x64 folder-box icon for the menu bar / system tray."""
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    """Generate a compact 44x44 Retina-ready folder-box icon for the menu bar / tray."""
+    img = Image.new("RGBA", (44, 44), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([6, 10, 58, 54], radius=12, fill=(30, 41, 59, 255))
-    draw.rounded_rectangle([14, 18, 34, 25], radius=4, fill=(16, 185, 129, 255))
-    draw.rounded_rectangle([14, 30, 50, 46], radius=6, fill=(248, 250, 252, 255))
+    draw.rounded_rectangle([4, 7, 40, 37], radius=8, fill=(30, 41, 59, 255))
+    draw.rounded_rectangle([10, 12, 23, 17], radius=3, fill=(16, 185, 129, 255))
+    draw.rounded_rectangle([10, 21, 34, 32], radius=4, fill=(248, 250, 252, 255))
     return img
 
 
@@ -233,7 +228,7 @@ def launch_tray(
     def _run_async(
         fn: Callable[[pystray.Icon], None],
     ) -> Callable[[pystray.Icon, pystray.MenuItem], None]:
-        """Run dialog-opening actions off the main Cocoa UI thread so native buttons stay clickable."""
+        """Run dialog-opening actions off the main UI thread so native buttons stay clickable."""
         def _handler(icon: pystray.Icon, item: pystray.MenuItem) -> None:
             def _worker() -> None:
                 if not dialog_lock.acquire(blocking=False):
@@ -390,6 +385,8 @@ def launch_tray(
             _notify("tidybox", f"Organized matching files into '{where}'.")
 
     def _on_dedupe_now(icon: pystray.Icon) -> None:
+        from tidybox.core import find_duplicates, quarantine_duplicates
+
         src = _current_source()
         dups = find_duplicates(src)
         if not dups:
@@ -425,25 +422,6 @@ def launch_tray(
     def _on_quit(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         stop_event.set()
         icon.stop()
-
-    def _background_scheduler() -> None:
-        while not stop_event.wait(interval_seconds):
-            if state["auto_watch"] and not dialog_lock.locked():
-                status = run_watch_cycle(
-                    _current_source(),
-                    config_path=config_path,
-                    dest_dir=_current_dest(),
-                    dated=state["dated"],
-                    date_by=state["date_by"],
-                    file_from=state["file_from"],
-                    file_to=state["file_to"],
-                    watch_start=state["watch_start"],
-                    watch_end=state["watch_end"],
-                    recursive=state["recursive"],
-                )
-                if status == "after_window":
-                    state["auto_watch"] = False
-                    _save_prefs(state)
 
     menu = pystray.Menu(
         pystray.MenuItem(
@@ -504,13 +482,32 @@ def launch_tray(
         pystray.MenuItem("Quit tidybox", _on_quit),
     )
 
-    scheduler_thread = threading.Thread(target=_background_scheduler, daemon=True)
-    scheduler_thread.start()
-
     icon = pystray.Icon(
         "tidybox",
         _create_tray_icon(),
-        f"tidybox ({_format_dir_path(str(resolved_source), resolved_source.name)})",
+        f"tidybox ({_format_dir_path(str(resolved_source), '')})",
         menu,
     )
+
+    def _background_scheduler() -> None:
+        while not stop_event.wait(interval_seconds):
+            if state["auto_watch"] and not dialog_lock.locked():
+                status = run_watch_cycle(
+                    _current_source(),
+                    config_path=config_path,
+                    dest_dir=_current_dest(),
+                    dated=state["dated"],
+                    date_by=state["date_by"],
+                    file_from=state["file_from"],
+                    file_to=state["file_to"],
+                    watch_start=state["watch_start"],
+                    watch_end=state["watch_end"],
+                    recursive=state["recursive"],
+                )
+                if status == "after_window":
+                    state["auto_watch"] = False
+                    _save_prefs(state)
+                    icon.update_menu()
+
+    threading.Thread(target=_background_scheduler, daemon=True).start()
     icon.run()

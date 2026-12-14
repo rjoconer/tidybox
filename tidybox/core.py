@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sys
 from collections import defaultdict
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -24,10 +26,11 @@ def _default_rules_path() -> Path:
     return repo_rules
 
 
-
 DEFAULT_RULES_PATH = _default_rules_path()
 LOG_FILENAME = ".tidybox_log.json"
 CHUNK_SIZE = 65536
+
+_RULES_CACHE: dict[Path, tuple[int, dict[str, str]]] = {}
 
 
 def parse_date_bound(value: str, is_end: bool = False) -> datetime:
@@ -53,8 +56,16 @@ def parse_date_bound(value: str, is_end: bool = False) -> datetime:
 
 
 def load_extension_map(config_path: Optional[Path] = None) -> dict[str, str]:
-    """Load rules.yaml and return a mapping of '.ext' -> 'Category/Subcategory'."""
+    """Load rules.yaml (cached by mtime) and return '.ext' -> 'Category/Subcategory'."""
     path = config_path.resolve() if config_path else DEFAULT_RULES_PATH
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+        cached = _RULES_CACHE.get(path)
+        if cached is not None and cached[0] == mtime_ns:
+            return dict(cached[1])
+    except OSError:
+        mtime_ns = -1
+
     with path.open("r", encoding="utf-8") as handle:
         data = yaml.safe_load(handle) or {}
 
@@ -63,9 +74,13 @@ def load_extension_map(config_path: Optional[Path] = None) -> dict[str, str]:
         for ext in extensions or []:
             normalized = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
             ext_map[normalized] = category
+
+    if mtime_ns >= 0:
+        _RULES_CACHE[path] = (mtime_ns, dict(ext_map))
     return ext_map
 
 
+@lru_cache(maxsize=256)
 def _is_month_year_folder(name: str) -> bool:
     try:
         datetime.strptime(name, "%B %Y")
@@ -74,17 +89,76 @@ def _is_month_year_folder(name: str) -> bool:
         return False
 
 
-def _is_managed_or_hidden(path: Path, source: Path, ext_map: dict[str, str]) -> bool:
+def _is_managed_or_hidden(
+    path: Path,
+    source: Path,
+    ext_map: dict[str, str],
+    top_roots: Optional[set[str]] = None,
+) -> bool:
     """Skip hidden files/folders, _duplicates, and already-organized category or Month-Year trees."""
     rel_parts = path.relative_to(source).parts
     if any(part.startswith(".") for part in rel_parts):
         return True
     if len(rel_parts) > 1:
         top_folder = rel_parts[0]
-        top_roots = {cat.split("/")[0] for cat in ext_map.values()} | {"Other", "_duplicates"}
-        if top_folder in top_roots or _is_month_year_folder(top_folder):
+        roots = (
+            top_roots
+            if top_roots is not None
+            else ({cat.split("/")[0] for cat in ext_map.values()} | {"Other", "_duplicates"})
+        )
+        if top_folder in roots or _is_month_year_folder(top_folder):
             return True
     return False
+
+
+def _iter_candidate_files(
+    source: Path,
+    top_roots: set[str],
+    recursive: bool,
+) -> list[tuple[Path, float]]:
+    """Collect candidate (file_path, mtime) pairs while pruning managed/hidden trees early."""
+    candidates: list[tuple[Path, float]] = []
+
+    if not recursive:
+        with os.scandir(source) as it:
+            for entry in it:
+                if entry.name.startswith(".") or not entry.is_file():
+                    continue
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                candidates.append((Path(entry.path), mtime))
+        candidates.sort(key=lambda pair: str(pair[0]).lower())
+        return candidates
+
+    for dirpath, dirnames, filenames in os.walk(source, topdown=True, followlinks=False):
+        current_root = Path(dirpath)
+        if current_root == source:
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not d.startswith(".")
+                and d not in top_roots
+                and not _is_month_year_folder(d)
+            ]
+        else:
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+
+        for fname in filenames:
+            if fname.startswith("."):
+                continue
+            file_path = current_root / fname
+            try:
+                if not file_path.is_file():
+                    continue
+                mtime = file_path.stat().st_mtime
+            except OSError:
+                continue
+            candidates.append((file_path, mtime))
+
+    candidates.sort(key=lambda pair: str(pair[0]).lower())
+    return candidates
 
 
 def _resolve_collision(target_path: Path, claimed: set[Path]) -> Path:
@@ -147,6 +221,7 @@ def organize_directory(
     source = target_dir.resolve()
     dest_root = dest_dir.resolve() if dest_dir is not None else source
     ext_map = load_extension_map(config_path)
+    top_roots = {cat.split("/")[0] for cat in ext_map.values()} | {"Other", "_duplicates"}
 
     start_dt = parse_date_bound(file_from, is_end=False) if isinstance(file_from, str) else file_from
     end_dt = parse_date_bound(file_to, is_end=True) if isinstance(file_to, str) else file_to
@@ -157,12 +232,8 @@ def organize_directory(
     claimed: set[Path] = set()
     now_dt = datetime.now()
 
-    entries = source.rglob("*") if recursive else source.iterdir()
-    for item in sorted(entries, key=lambda p: str(p).lower()):
-        if not item.is_file() or _is_managed_or_hidden(item, source, ext_map):
-            continue
-
-        mtime_dt = datetime.fromtimestamp(item.stat().st_mtime)
+    for item, mtime_ts in _iter_candidate_files(source, top_roots, recursive):
+        mtime_dt = datetime.fromtimestamp(mtime_ts)
         if start_dt is not None and mtime_dt < start_dt:
             continue
         if end_dt is not None and mtime_dt > end_dt:
@@ -206,37 +277,87 @@ def organize_directory(
 
 
 def compute_sha256(file_path: Path) -> str:
-    """Compute a chunked SHA-256 hex digest without loading the file into memory."""
-    hasher = hashlib.sha256()
+    """Compute a streaming SHA-256 hex digest without loading the file into memory."""
     with file_path.open("rb") as handle:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+        hasher = hashlib.sha256()
         while chunk := handle.read(CHUNK_SIZE):
             hasher.update(chunk)
+        return hasher.hexdigest()
+
+
+def _partial_sha256(file_path: Path, file_size: int) -> str:
+    """Hash the size plus first and last CHUNK_SIZE bytes to filter non-matching files fast."""
+    hasher = hashlib.sha256()
+    hasher.update(file_size.to_bytes(8, "big", signed=False))
+    with file_path.open("rb") as handle:
+        head = handle.read(CHUNK_SIZE)
+        hasher.update(head)
+        if file_size > CHUNK_SIZE:
+            offset = max(CHUNK_SIZE, file_size - CHUNK_SIZE)
+            handle.seek(offset)
+            tail = handle.read(CHUNK_SIZE)
+            hasher.update(tail)
     return hasher.hexdigest()
 
 
 def find_duplicates(target_dir: Path, recursive: bool = True) -> dict[str, list[Path]]:
-    """Identify exact duplicate files using byte-size pre-filtering + SHA-256 hashing."""
+    """Identify exact duplicate files using size + partial pre-hash + full SHA-256 hashing."""
     root = target_dir.resolve()
-    iterator = root.rglob("*") if recursive else root.iterdir()
-
     by_size: dict[int, list[Path]] = defaultdict(list)
-    for path in iterator:
-        if not path.is_file() or path.name.startswith("."):
-            continue
-        if "_duplicates" in path.relative_to(root).parts:
-            continue
-        by_size[path.stat().st_size].append(path)
+
+    if not recursive:
+        with os.scandir(root) as it:
+            for entry in it:
+                if entry.name.startswith(".") or not entry.is_file():
+                    continue
+                try:
+                    by_size[entry.stat().st_size].append(Path(entry.path))
+                except OSError:
+                    continue
+    else:
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            dirnames[:] = [d for d in dirnames if d != "_duplicates"]
+            current_root = Path(dirpath)
+            for fname in filenames:
+                if fname.startswith("."):
+                    continue
+                path = current_root / fname
+                try:
+                    if not path.is_file():
+                        continue
+                    by_size[path.stat().st_size].append(path)
+                except OSError:
+                    continue
 
     duplicates: dict[str, list[Path]] = {}
-    for paths in by_size.values():
+    for file_size, paths in by_size.items():
         if len(paths) < 2:
             continue
-        by_hash: dict[str, list[Path]] = defaultdict(list)
-        for path in sorted(paths, key=lambda p: str(p)):
-            by_hash[compute_sha256(path)].append(path)
-        for digest, matching in by_hash.items():
-            if len(matching) > 1:
-                duplicates[digest] = matching
+
+        sorted_paths = sorted(paths, key=lambda p: str(p))
+        if file_size > CHUNK_SIZE * 2:
+            by_partial: dict[str, list[Path]] = defaultdict(list)
+            for path in sorted_paths:
+                try:
+                    by_partial[_partial_sha256(path, file_size)].append(path)
+                except OSError:
+                    continue
+            candidate_groups = [group for group in by_partial.values() if len(group) > 1]
+        else:
+            candidate_groups = [sorted_paths]
+
+        for group in candidate_groups:
+            by_hash: dict[str, list[Path]] = defaultdict(list)
+            for path in group:
+                try:
+                    by_hash[compute_sha256(path)].append(path)
+                except OSError:
+                    continue
+            for digest, matching in by_hash.items():
+                if len(matching) > 1:
+                    duplicates[digest] = matching
 
     return duplicates
 

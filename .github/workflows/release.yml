@@ -33,6 +33,13 @@ jobs:
             --icon build_assets/icon.icns \
             --add-data "rules.yaml:." \
             --collect-submodules pystray \
+            --exclude-module pystray._win32 \
+            --exclude-module pystray._xorg \
+            --exclude-module pystray._gtk \
+            --exclude-module pystray._appindicator \
+            --exclude-module pytest \
+            --exclude-module _pytest \
+            --exclude-module pydoc \
             tidybox/app_entry.py
           /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" dist/tidybox.app/Contents/Info.plist
           codesign --force --deep --sign - dist/tidybox.app
@@ -66,6 +73,13 @@ jobs:
             --icon build_assets/icon.ico `
             --add-data "rules.yaml;." `
             --collect-submodules pystray `
+            --exclude-module pystray._darwin `
+            --exclude-module pystray._xorg `
+            --exclude-module pystray._gtk `
+            --exclude-module pystray._appindicator `
+            --exclude-module pytest `
+            --exclude-module _pytest `
+            --exclude-module pydoc `
             --hidden-import tkinter `
             --hidden-import tkinter.filedialog `
             --hidden-import tkinter.messagebox `
