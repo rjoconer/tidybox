@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sys
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -10,7 +11,14 @@ from typing import Optional
 
 import yaml
 
-DEFAULT_RULES_PATH = Path(__file__).resolve().parent.parent / "rules.yaml"
+
+def _default_rules_path() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS) / "rules.yaml"
+    return Path(__file__).resolve().parent.parent / "rules.yaml"
+
+
+DEFAULT_RULES_PATH = _default_rules_path()
 LOG_FILENAME = ".tidybox_log.json"
 CHUNK_SIZE = 65536
 

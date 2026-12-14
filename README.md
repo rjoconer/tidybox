@@ -16,6 +16,15 @@
 
 ---
 
+## Quick Download (No Terminal Required)
+
+Want to use **tidybox** without installing Python or touching Terminal? Download the latest desktop app from the **[Releases page](https://github.com/rjoconer/tidybox/releases)**:
+
+- **Mac (`tidybox-macos.zip`):** Unzip it, drag `tidybox.app` into your `Applications` folder, and double-click it to add the `tidybox` icon to your top menu bar.
+  *(First-time macOS note: Because the app is indie/unsigned, if macOS blocks it on first launch, right-click `tidybox.app` → **Open** → **Open**, or go to **System Settings → Privacy & Security → Open Anyway**.)*
+- **Windows (`tidybox-windows.exe`):** Double-click `tidybox-windows.exe` to add the `tidybox` icon to your bottom-right system tray.
+  *(First-time Windows note: If SmartScreen says "Windows protected your PC," click **More info** → **Run anyway**.)*
+
 ## Beginner Setup Guide (No Coding Experience Needed)
 
 ### Before You Start

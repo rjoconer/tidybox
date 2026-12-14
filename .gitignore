@@ -5,3 +5,9 @@ __pycache__/
 .pytest_cache/
 .tidybox_log.json
 .DS_Store
+
+# PyInstaller & desktop build artifacts
+build/
+dist/
+build_assets/
+*.spec
