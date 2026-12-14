@@ -1,50 +1,105 @@
 # tidybox
 
-A cross-platform CLI utility that organizes cluttered directories using customizable YAML rules, watches folders on a schedule with native confirmation prompts, detects exact duplicate files via SHA-256 hashing, and supports full transaction rollbacks.
+**tidybox** is a lightweight desktop tool that cleans up messy folders (like `Downloads` or `Desktop`) in seconds, catches exact duplicate files wasting storage, and includes a built-in **Undo** command if you change your mind.
 
-## Features
+> **Compatibility:** Works on **macOS, Windows, and Linux** laptops and desktops (does not run on phones).
 
-- **Rule-Based Organization:** Sorts top-level files into category folders (`Documents`, `Images`, `Code`, `Archives`, etc.) via `rules.yaml` or a custom `--config` file.
-- **Interval Watcher with Confirmation Dialog:** Periodically checks a target folder and displays a native OS confirmation prompt before organizing newly added files.
-- **Content-Verified Deduplication:** Uses a two-stage pipeline (byte-size pre-filtering followed by chunked SHA-256 hashing) to identify exact duplicates without loading large files into memory.
-- **Safe by Default:** Supports `--dry-run` previews, automatic filename collision resolution (`file (1).pdf`), and non-destructive `_duplicates/` quarantine.
-- **Full Rollback (`undo`):** Logs every batch operation to a local `.tidybox_log.json` file so you can revert moves cleanly.
+---
 
-## Installation
+## What It Does (In Plain English)
 
-Requires Python 3.9+.
+- **Auto-Sorts Messy Folders:** Groups loose files into neat subfolders (`Documents`, `Images`, `Videos`, `Audio`, `Archives`, `Installers`, and `Code`) automatically.
+- **Catches Sneaky Duplicates:** Looks inside the actual contents of your files (using SHA-256 verification)—not just their filenames—so it catches exact copies even if one is named `resume.pdf` and the other is `resume_final (1).pdf`.
+- **Never Deletes Without Asking:** Duplicate copies are safely moved into a `_duplicates/` folder rather than permanently deleted, and existing files are never overwritten.
+- **Interval Watcher with Confirmation Popups:** Can check a folder every 30 minutes and pop up a native dialog box asking *"Would you like to organize them now?"* before touching anything.
+- **Instant Undo:** Every move is recorded locally so you can revert everything back to where it started with one command.
+
+---
+
+## Beginner Setup Guide (No Coding Experience Needed)
+
+### Before You Start
+Make sure your computer has **Python (version 3.9 or newer)** and **Git** installed:
+- **Mac:** Open the **Terminal** app (search "Terminal" in Spotlight) and run `git --version` and `python3 --version`. If either is missing, macOS will prompt you to install them automatically.
+- **Windows:** Download Python from [python.org](https://www.python.org/downloads/) and Git from [git-scm.com](https://git-scm.com/downloads). **Important:** On the first screen of the Python installer, check the box that says **"Add python.exe to PATH"** before clicking Install.
+
+---
+
+### Step 1: Download & Install `tidybox`
+
+#### On Mac / Linux
+Open **Terminal**, paste these commands one by one (or all together), and press **Enter**:
 
 ```bash
 git clone [https://github.com/rjoconer/tidybox.git](https://github.com/rjoconer/tidybox.git)
 cd tidybox
 python3 -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
+source .venv/bin/activate
 pip install -e .
 ```
 
-## Usage
+#### On Windows
+Open **Command Prompt** (search `cmd` in the Start menu), paste these commands, and press **Enter**:
 
-```bash
-# Preview how a folder will be organized without moving files
-tidybox organize ~/Downloads --dry-run
-
-# Organize files using the default rules.yaml (or pass --config custom.yaml)
-tidybox organize ~/Downloads
-
-# Watch a folder every 30 minutes and prompt before organizing new files
-tidybox watch ~/Downloads --interval 30
-
-# Scan recursively for exact duplicates
-tidybox dedupe ~/Downloads
-
-# Safely isolate duplicate copies into a _duplicates/ folder
-tidybox dedupe ~/Downloads --quarantine
-
-# Revert the most recent organize or dedupe operation
-tidybox undo ~/Downloads
+```bat
+git clone [https://github.com/rjoconer/tidybox.git](https://github.com/rjoconer/tidybox.git)
+cd tidybox
+python -m venv .venv
+.venv\Scripts\activate
+pip install -e .
 ```
 
-## Running Tests
+*(Note for Windows PowerShell users: If `.venv\Scripts\activate` gives a red security error, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` first, then run `.venv\Scripts\activate` again.)*
+
+---
+
+### Step 2: Try It Safely
+
+Want to test it without touching your real files first? Create an empty folder on your Desktop called `tidybox-test`, drop a few random copies of files into it, and run the commands below.
+
+#### 1. Preview what it will do (moves nothing)
+```bash
+tidybox organize ~/Desktop/tidybox-test --dry-run
+```
+
+#### 2. Organize the folder for real
+```bash
+tidybox organize ~/Desktop/tidybox-test
+```
+
+#### 3. Undo everything (puts all files right back)
+```bash
+tidybox undo ~/Desktop/tidybox-test
+```
+
+#### 4. Find & isolate duplicate files
+```bash
+# Scan a folder and list any exact duplicates
+tidybox dedupe ~/Downloads
+
+# Move extra copies into a safe _duplicates/ folder
+tidybox dedupe ~/Downloads --quarantine
+```
+
+#### 5. Watch a folder automatically (with a popup prompt)
+```bash
+# Checks Downloads every 30 minutes and asks before moving new files
+tidybox watch ~/Downloads --interval 30
+```
+*(Keep the terminal window open while `watch` is running. Press `Ctrl + C` anytime to stop it.)*
+
+---
+
+## Good to Know
+
+- **If you close your terminal and come back later:** Type `cd tidybox` and reactivate the environment before running commands again:
+  - **Mac/Linux:** `source .venv/bin/activate`
+  - **Windows:** `.venv\Scripts\activate`
+- **Customizing folder categories:** You can edit `rules.yaml` inside the `tidybox` folder with any text editor to add new file extensions or rename categories.
+
+---
+
+## Running Automated Tests (Developers)
 
 ```bash
 pytest -v
