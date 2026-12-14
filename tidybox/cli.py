@@ -13,6 +13,7 @@ from tidybox.core import (
     quarantine_duplicates,
     undo_last_transaction,
 )
+from tidybox.watcher import watch_directory
 
 app = typer.Typer(
     name="tidybox",
@@ -101,6 +102,34 @@ def undo(
         return
 
     console.print(f"[bold green]Reverted '{action}':[/bold green] Restored {restored} file(s) to their original locations.")
+
+
+@app.command()
+def watch(
+    target: Path = typer.Argument(..., exists=True, file_okay=False, dir_okay=True, help="Directory to watch."),
+    interval: int = typer.Option(30, "--interval", "-i", min=1, help="Check interval in minutes (default: 30)."),
+    seconds: Optional[int] = typer.Option(None, "--seconds", "-s", min=1, help="Override interval in seconds (useful for testing)."),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", exists=True, dir_okay=False, help="Custom rules.yaml path."),
+) -> None:
+    """Watch a folder on an interval and prompt before organizing new files."""
+    wait_seconds = seconds if seconds is not None else interval * 60
+    unit_label = f"{wait_seconds}s" if seconds is not None else f"{interval}m"
+
+    console.print(
+        f"[bold cyan]Watching[/bold cyan] [green]{target.resolve()}[/green] every [bold]{unit_label}[/bold]. "
+        "Press [bold]Ctrl+C[/bold] to stop."
+    )
+
+    def _log_status(status: str) -> None:
+        if status == "organized":
+            console.print("[bold green]Organized new files.[/bold green] Run [bold]tidybox undo[/bold] to revert.")
+        elif status == "skipped":
+            console.print("[yellow]Skipped by user.[/yellow] Will check again next cycle.")
+
+    try:
+        watch_directory(target, interval_seconds=wait_seconds, config_path=config, on_status=_log_status)
+    except KeyboardInterrupt:
+        console.print("\n[dim]Stopped watching.[/dim]")
 
 
 if __name__ == "__main__":

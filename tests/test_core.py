@@ -7,6 +7,7 @@ from tidybox.core import (
     quarantine_duplicates,
     undo_last_transaction,
 )
+from tidybox.watcher import run_watch_cycle
 
 
 def test_organize_dry_run_does_not_move_files(tmp_path: Path) -> None:
@@ -76,3 +77,17 @@ def test_find_and_quarantine_duplicates_with_undo(tmp_path: Path) -> None:
     assert action == "dedupe"
     assert restored == 1
     assert f2.exists()
+
+
+def test_watch_cycle_prompts_and_respects_user_choice(tmp_path: Path) -> None:
+    assert run_watch_cycle(tmp_path, prompt_fn=lambda *_: True) == "empty"
+
+    pdf = tmp_path / "lecture.pdf"
+    pdf.write_text("notes", encoding="utf-8")
+
+    assert run_watch_cycle(tmp_path, prompt_fn=lambda *_: False) == "skipped"
+    assert pdf.exists()
+
+    assert run_watch_cycle(tmp_path, prompt_fn=lambda *_: True) == "organized"
+    assert not pdf.exists()
+    assert (tmp_path / "Documents" / "lecture.pdf").exists()
