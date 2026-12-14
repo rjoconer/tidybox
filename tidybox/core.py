@@ -15,7 +15,14 @@ import yaml
 def _default_rules_path() -> Path:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Path(sys._MEIPASS) / "rules.yaml"
-    return Path(__file__).resolve().parent.parent / "rules.yaml"
+    repo_rules = Path(__file__).resolve().parent.parent / "rules.yaml"
+    if repo_rules.exists():
+        return repo_rules
+    cwd_rules = Path.cwd() / "rules.yaml"
+    if cwd_rules.exists():
+        return cwd_rules
+    return repo_rules
+
 
 
 DEFAULT_RULES_PATH = _default_rules_path()
