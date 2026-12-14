@@ -1,18 +1,18 @@
 # tidybox
 
-**tidybox** is a lightweight desktop tool that cleans up messy folders (like `Downloads` or `Desktop`) in seconds, catches exact duplicate files wasting storage, and includes a built-in **Undo** command if you change your mind.
+**tidybox** is a cross-platform desktop utility that cleans up cluttered directories (like `Downloads` or `Desktop`), archives files into Month-Year folders (`November 2026/`), splits documents by type (`PDFs`, `Word Documents`, `Spreadsheets`, `Presentations`, `Text & Notes`), catches exact duplicate files via SHA-256 hashing, and includes full **Undo** rollback support.
 
 > **Compatibility:** Works on **macOS, Windows, and Linux** laptops and desktops (does not run on phones).
 
 ---
 
-## What It Does (In Plain English)
+## Features
 
-- **Auto-Sorts Messy Folders:** Groups loose files into neat subfolders (`Documents`, `Images`, `Videos`, `Audio`, `Archives`, `Installers`, and `Code`) automatically.
-- **Catches Sneaky Duplicates:** Looks inside the actual contents of your files (using SHA-256 verification)—not just their filenames—so it catches exact copies even if one is named `resume.pdf` and the other is `resume_final (1).pdf`.
-- **Never Deletes Without Asking:** Duplicate copies are safely moved into a `_duplicates/` folder rather than permanently deleted, and existing files are never overwritten.
-- **Interval Watcher with Confirmation Popups:** Can check a folder every 30 minutes and pop up a native dialog box asking *"Would you like to organize them now?"* before touching anything.
-- **Instant Undo:** Every move is recorded locally so you can revert everything back to where it started with one command.
+- **Smart Nested Categories:** Sorts files into `Images`, `Videos`, `Audio`, `Archives`, `Installers`, `Code`, and splits `Documents` into `PDFs`, `Word Documents`, `Spreadsheets`, `Presentations`, and `Text & Notes`.
+- **Custom Check & Save Directories:** Choose any source directory to scan (top-level only or recursively across subdirectories) and save organized output into a separate archive directory grouped by month and year (e.g., `November 2026/Documents/PDFs/`).
+- **Date-Range Filtering & Scan Timetables:** Filter which files get organized by date (`--from` / `--to`), or set an active start and end date timetable (`--start-on` / `--end-on`) for background watching.
+- **Menu Bar / System Tray App:** Lives as a clickable icon in your top macOS Menu Bar or bottom-right Windows System Tray with native directory pickers, one-click manual checks, and a toggleable background timer.
+- **SHA-256 Duplicate Quarantine & Undo:** Detects exact duplicate files using byte-size pre-filtering + SHA-256 hashing, isolates extra copies into `_duplicates/`, and records every move in `.tidybox_log.json` for instant rollback.
 
 ---
 
@@ -20,15 +20,15 @@
 
 ### Before You Start
 Make sure your computer has **Python (version 3.9 or newer)** and **Git** installed:
-- **Mac:** Open the **Terminal** app (search "Terminal" in Spotlight) and run `git --version` and `python3 --version`. If either is missing, macOS will prompt you to install them automatically.
-- **Windows:** Download Python from [python.org](https://www.python.org/downloads/) and Git from [git-scm.com](https://git-scm.com/downloads). **Important:** On the first screen of the Python installer, check the box that says **"Add python.exe to PATH"** before clicking Install.
+- **Mac:** Open **Terminal** and run `git --version` and `python3 --version`. If either is missing, macOS will prompt you to install them.
+- **Windows:** Download Python from [python.org](https://www.python.org/downloads/) and Git from [git-scm.com](https://git-scm.com/downloads). **Important:** Check **"Add python.exe to PATH"** on the first screen of the Python installer.
 
 ---
 
 ### Step 1: Download & Install `tidybox`
 
 #### On Mac / Linux
-Open **Terminal**, paste these commands one by one (or all together), and press **Enter**:
+Open **Terminal** and run:
 
 ```bash
 git clone [https://github.com/rjoconer/tidybox.git](https://github.com/rjoconer/tidybox.git)
@@ -39,7 +39,7 @@ pip install -e .
 ```
 
 #### On Windows
-Open **Command Prompt** (search `cmd` in the Start menu), paste these commands, and press **Enter**:
+Open **Command Prompt** (`cmd`) and run:
 
 ```bat
 git clone [https://github.com/rjoconer/tidybox.git](https://github.com/rjoconer/tidybox.git)
@@ -49,62 +49,45 @@ python -m venv .venv
 pip install -e .
 ```
 
-*(Note for Windows PowerShell users: If `.venv\Scripts\activate` gives a red security error, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` first, then run `.venv\Scripts\activate` again.)*
+*(Windows PowerShell note: If `.venv\Scripts\activate` gives a red security error, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` first.)*
 
 ---
 
-### Step 2: Try It Safely
+### Step 2: Using `tidybox`
 
-Want to test it without touching your real files first? Create an empty folder on your Desktop called `tidybox-test`, drop a few random copies of files into it, and run the commands below.
-
-#### 1. Preview what it will do (moves nothing)
+#### Option A: Menu Bar / System Tray App (Easiest)
 ```bash
-tidybox organize ~/Desktop/tidybox-test --dry-run
+tidybox tray
 ```
+Click the `tidybox` icon in your top menu bar (Mac) or bottom-right system tray (Windows) to:
+- **Select Directory to Check...** and **Select Save Directory...** using native directory pickers
+- Toggle **Include Subdirectories (Scan Whole Directory)** to scan nested folders as well as top-level files
+- Click **Check & Organize Now**, **Quarantine Duplicates**, or **Undo Last Action** anytime
+- Set a **File Date Filter (From / To)** or **Scan Timetable (Start / End)**
+- Toggle **Group by Month & Year** and **Auto-Watch (Every 30m)** on or off
 
-#### 2. Organize the folder for real
+*(Mac background tip: To keep the menu-bar icon open after closing Terminal, run `nohup tidybox tray >/dev/null 2>&1 &`, then run `disown && exit`.)*
+
+#### Option B: Terminal Commands
 ```bash
-tidybox organize ~/Desktop/tidybox-test
-```
+# Preview what will move without touching any files
+tidybox organize ~/Downloads --dry-run
 
-#### 3. Undo everything (puts all files right back)
-```bash
-tidybox undo ~/Desktop/tidybox-test
-```
+# Organize Downloads (including subdirectories) into a dated archive directory
+tidybox organize ~/Downloads --dest ~/Documents/TidyArchive --recursive --dated
 
-#### 4. Find & isolate duplicate files
-```bash
-# Scan a folder and list any exact duplicates
-tidybox dedupe ~/Downloads
+# Organize only files modified in November 2026
+tidybox organize ~/Downloads --dest ~/Documents/TidyArchive --dated --from 2026-11-01 --to 2026-11-30
 
-# Move extra copies into a safe _duplicates/ folder
+# Watch Downloads every 30 mins within a specific date timetable (prompts before moving files)
+tidybox watch ~/Downloads --dest ~/Documents/TidyArchive --dated --start-on 2026-11-01 --end-on 2026-12-18
+
+# Find and isolate exact duplicate files into _duplicates/
 tidybox dedupe ~/Downloads --quarantine
+
+# Revert the most recent organize or dedupe run
+tidybox undo ~/Downloads
 ```
-
-#### 5. Watch a folder automatically (with a popup prompt)
-```bash
-# Checks Downloads every 30 minutes and asks before moving new files
-tidybox watch ~/Downloads --interval 30
-```
-*(Keep the terminal window open while `watch` is running. Press `Ctrl + C` anytime to stop it.)*
-
-#### 6. Run as a Menu Bar / System Tray App (Mac & Windows)
-```bash
-# Adds a tidybox icon to your top menu bar (Mac) or bottom-right system tray (Windows)
-# Includes one-click Organize, Dedupe, Undo, and a toggleable 30-minute Auto-Watch
-tidybox tray ~/Downloads
-```
-*(Tip: Pass `--no-auto` if you want it to only check when you click the icon, or `--interval 60` to change the check timer.)*
-
-
----
-
-## Good to Know
-
-- **If you close your terminal and come back later:** Type `cd tidybox` and reactivate the environment before running commands again:
-  - **Mac/Linux:** `source .venv/bin/activate`
-  - **Windows:** `.venv\Scripts\activate`
-- **Customizing folder categories:** You can edit `rules.yaml` inside the `tidybox` folder with any text editor to add new file extensions or rename categories.
 
 ---
 

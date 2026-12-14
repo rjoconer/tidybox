@@ -4,202 +4,289 @@ import hashlib
 import json
 import shutil
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Optional
 
 import yaml
 
-LOG_FILENAME = ".tidybox_log.json"
 DEFAULT_RULES_PATH = Path(__file__).resolve().parent.parent / "rules.yaml"
+LOG_FILENAME = ".tidybox_log.json"
+CHUNK_SIZE = 65536
 
 
-def load_rules(config_path: Optional[Path] = None) -> Dict[str, str]:
-    """Load YAML rules and return a lowercase extension -> category mapping."""
-    path = config_path or DEFAULT_RULES_PATH
-    if not path.exists():
-        raise FileNotFoundError(f"Rules file not found: {path}")
+def parse_date_bound(value: str, is_end: bool = False) -> datetime:
+    """Parse 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM' into a datetime bound."""
+    cleaned = value.strip()
+    if len(cleaned) == 10:
+        try:
+            parsed = datetime.strptime(cleaned, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid date '{value}'. Use YYYY-MM-DD (e.g., 2026-11-01)."
+            ) from exc
+        if is_end:
+            return parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return parsed.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    with path.open("r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
+    try:
+        return datetime.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid date/time '{value}'. Use YYYY-MM-DD or YYYY-MM-DD HH:MM."
+        ) from exc
 
-    ext_map: Dict[str, str] = {}
-    for category, extensions in data.get("categories", {}).items():
+
+def load_extension_map(config_path: Optional[Path] = None) -> dict[str, str]:
+    """Load rules.yaml and return a mapping of '.ext' -> 'Category/Subcategory'."""
+    path = config_path.resolve() if config_path else DEFAULT_RULES_PATH
+    with path.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+
+    ext_map: dict[str, str] = {}
+    for category, extensions in (data.get("categories") or {}).items():
         for ext in extensions or []:
             normalized = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
             ext_map[normalized] = category
     return ext_map
 
 
-def compute_sha256(file_path: Path, chunk_size: int = 65536) -> str:
-    """Compute SHA-256 hash of a file in chunks to keep memory usage low."""
-    hasher = hashlib.sha256()
-    with file_path.open("rb") as f:
-        while chunk := f.read(chunk_size):
-            hasher.update(chunk)
-    return hasher.hexdigest()
+def _is_month_year_folder(name: str) -> bool:
+    try:
+        datetime.strptime(name, "%B %Y")
+        return True
+    except ValueError:
+        return False
 
 
-def _resolve_collision(dest: Path) -> Path:
-    """Avoid overwriting existing files by appending (1), (2), etc."""
-    if not dest.exists():
-        return dest
-    stem, suffix = dest.stem, dest.suffix
+def _is_managed_or_hidden(path: Path, source: Path, ext_map: dict[str, str]) -> bool:
+    """Skip hidden files/folders, _duplicates, and already-organized category or Month-Year trees."""
+    rel_parts = path.relative_to(source).parts
+    if any(part.startswith(".") for part in rel_parts):
+        return True
+    if len(rel_parts) > 1:
+        top_folder = rel_parts[0]
+        top_roots = {cat.split("/")[0] for cat in ext_map.values()} | {"Other", "_duplicates"}
+        if top_folder in top_roots or _is_month_year_folder(top_folder):
+            return True
+    return False
+
+
+def _resolve_collision(target_path: Path, claimed: set[Path]) -> Path:
+    """Append ' (1)', ' (2)', etc. if target_path already exists or is claimed."""
+    candidate = target_path
     counter = 1
-    while True:
-        candidate = dest.with_name(f"{stem} ({counter}){suffix}")
-        if not candidate.exists():
-            return candidate
+    while candidate.exists() or candidate in claimed:
+        candidate = target_path.with_name(f"{target_path.stem} ({counter}){target_path.suffix}")
         counter += 1
+    return candidate
 
 
-def _append_transaction(target_dir: Path, action: str, moves: List[Dict[str, str]]) -> None:
-    """Append a batch of file moves to the directory's rollback log."""
-    if not moves:
+def _read_transactions(log_path: Path) -> list[dict]:
+    """Read the transaction stack from .tidybox_log.json."""
+    if not log_path.exists():
+        return []
+    try:
+        data = json.loads(log_path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict) and "action" in data:
+            return [data]
+    except Exception:
+        return []
+    return []
+
+
+def _write_transactions(log_path: Path, transactions: list[dict]) -> None:
+    """Persist or remove .tidybox_log.json."""
+    if not transactions:
+        if log_path.exists():
+            log_path.unlink()
         return
-    log_path = target_dir / LOG_FILENAME
-    history: List[Dict] = []
-    if log_path.exists():
-        try:
-            history = json.loads(log_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            history = []
+    log_path.write_text(json.dumps(transactions, indent=2), encoding="utf-8")
 
-    history.append(
-        {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "action": action,
-            "moves": moves,
-        }
-    )
-    log_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+def _cleanup_empty_parents(start_dir: Path, stop_roots: set[Path]) -> None:
+    """Remove empty directories upward until reaching a protected root folder."""
+    current = start_dir
+    while current not in stop_roots and current != current.parent:
+        try:
+            current.rmdir()
+            current = current.parent
+        except OSError:
+            break
 
 
 def organize_directory(
     target_dir: Path,
     config_path: Optional[Path] = None,
     dry_run: bool = False,
-    fallback_category: str = "Other",
-) -> List[Tuple[Path, Path, str]]:
-    """Sort top-level files in target_dir into category subfolders."""
-    target_dir = target_dir.resolve()
-    if not target_dir.is_dir():
-        raise NotADirectoryError(f"Not a directory: {target_dir}")
+    dest_dir: Optional[Path] = None,
+    dated: bool = False,
+    date_by: str = "modified",
+    file_from: Optional[datetime | str] = None,
+    file_to: Optional[datetime | str] = None,
+    recursive: bool = False,
+) -> list[tuple[Path, Path, str]]:
+    """Sort files into nested category folders, with optional recursion, date filters, and Month-Year grouping."""
+    source = target_dir.resolve()
+    dest_root = dest_dir.resolve() if dest_dir is not None else source
+    ext_map = load_extension_map(config_path)
 
-    ext_map = load_rules(config_path)
-    planned: List[Tuple[Path, Path, str]] = []
-    executed_moves: List[Dict[str, str]] = []
+    start_dt = parse_date_bound(file_from, is_end=False) if isinstance(file_from, str) else file_from
+    end_dt = parse_date_bound(file_to, is_end=True) if isinstance(file_to, str) else file_to
+    if start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise ValueError("Start date (--from) cannot be after end date (--to).")
 
-    for item in sorted(target_dir.iterdir()):
-        if not item.is_file() or item.name.startswith("."):
+    planned: list[tuple[Path, Path, str]] = []
+    claimed: set[Path] = set()
+    now_dt = datetime.now()
+
+    entries = source.rglob("*") if recursive else source.iterdir()
+    for item in sorted(entries, key=lambda p: str(p).lower()):
+        if not item.is_file() or _is_managed_or_hidden(item, source, ext_map):
             continue
 
-        category = ext_map.get(item.suffix.lower(), fallback_category)
-        dest_dir = target_dir / category
-        dest_path = _resolve_collision(dest_dir / item.name)
-        planned.append((item, dest_path, category))
+        mtime_dt = datetime.fromtimestamp(item.stat().st_mtime)
+        if start_dt is not None and mtime_dt < start_dt:
+            continue
+        if end_dt is not None and mtime_dt > end_dt:
+            continue
 
-        if not dry_run:
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(item), str(dest_path))
-            executed_moves.append({"src": str(item), "dst": str(dest_path)})
+        category = ext_map.get(item.suffix.lower(), "Other")
+        if dated:
+            dt = now_dt if date_by == "now" else mtime_dt
+            folder_label = dt.strftime("%B %Y")
+            target_folder = dest_root / folder_label / Path(category)
+        else:
+            target_folder = dest_root / Path(category)
 
-    if not dry_run:
-        _append_transaction(target_dir, "organize", executed_moves)
+        if item.parent == target_folder:
+            continue
 
+        destination = _resolve_collision(target_folder / item.name, claimed)
+        claimed.add(destination)
+        planned.append((item, destination, category))
+
+    if dry_run or not planned:
+        return planned
+
+    moves: list[dict[str, str]] = []
+    for src, dst, _ in planned:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        moves.append({"src": str(src), "dst": str(dst)})
+
+    log_path = source / LOG_FILENAME
+    transactions = _read_transactions(log_path)
+    transactions.append(
+        {
+            "action": "organize",
+            "dest_root": str(dest_root),
+            "moves": moves,
+        }
+    )
+    _write_transactions(log_path, transactions)
     return planned
 
 
-def find_duplicates(
-    target_dir: Path, recursive: bool = True
-) -> Dict[str, List[Path]]:
-    """Find exact duplicate files using size pre-filtering + SHA-256 hashing."""
-    target_dir = target_dir.resolve()
-    if not target_dir.is_dir():
-        raise NotADirectoryError(f"Not a directory: {target_dir}")
+def compute_sha256(file_path: Path) -> str:
+    """Compute a chunked SHA-256 hex digest without loading the file into memory."""
+    hasher = hashlib.sha256()
+    with file_path.open("rb") as handle:
+        while chunk := handle.read(CHUNK_SIZE):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
-    # Step 1: Group by file size first (fast pre-filter to avoid hashing unique sizes)
-    size_groups: Dict[int, List[Path]] = defaultdict(list)
-    iterator = target_dir.rglob("*") if recursive else target_dir.iterdir()
 
-    for item in iterator:
-        if not item.is_file() or item.name.startswith("."):
+def find_duplicates(target_dir: Path, recursive: bool = True) -> dict[str, list[Path]]:
+    """Identify exact duplicate files using byte-size pre-filtering + SHA-256 hashing."""
+    root = target_dir.resolve()
+    iterator = root.rglob("*") if recursive else root.iterdir()
+
+    by_size: dict[int, list[Path]] = defaultdict(list)
+    for path in iterator:
+        if not path.is_file() or path.name.startswith("."):
             continue
-        if any(part.startswith(".") for part in item.relative_to(target_dir).parts):
+        if "_duplicates" in path.relative_to(root).parts:
             continue
-        size_groups[item.stat().st_size].append(item)
+        by_size[path.stat().st_size].append(path)
 
-    # Step 2: Hash only files that share the same byte size
-    hash_groups: Dict[str, List[Path]] = defaultdict(list)
-    for paths in size_groups.values():
+    duplicates: dict[str, list[Path]] = {}
+    for paths in by_size.values():
         if len(paths) < 2:
             continue
-        for p in sorted(paths):
-            digest = compute_sha256(p)
-            hash_groups[digest].append(p)
+        by_hash: dict[str, list[Path]] = defaultdict(list)
+        for path in sorted(paths, key=lambda p: str(p)):
+            by_hash[compute_sha256(path)].append(path)
+        for digest, matching in by_hash.items():
+            if len(matching) > 1:
+                duplicates[digest] = matching
 
-    return {digest: paths for digest, paths in hash_groups.items() if len(paths) > 1}
+    return duplicates
 
 
 def quarantine_duplicates(
     target_dir: Path,
-    duplicates: Dict[str, List[Path]],
+    duplicates: dict[str, list[Path]],
     dry_run: bool = False,
-) -> List[Tuple[Path, Path]]:
-    """Move duplicate copies (keeping the first original) into _duplicates/."""
-    target_dir = target_dir.resolve()
-    quarantine_dir = target_dir / "_duplicates"
-    planned: List[Tuple[Path, Path]] = []
-    executed_moves: List[Dict[str, str]] = []
+) -> list[tuple[Path, Path]]:
+    """Move duplicate copies (keeping the first path per hash) into _duplicates/."""
+    root = target_dir.resolve()
+    quarantine_dir = root / "_duplicates"
+    planned: list[tuple[Path, Path]] = []
+    claimed: set[Path] = set()
 
     for paths in duplicates.values():
-        # Keep paths[0] as the original; quarantine the rest
-        for dup in paths[1:]:
-            dest = _resolve_collision(quarantine_dir / dup.name)
-            planned.append((dup, dest))
-            if not dry_run:
-                quarantine_dir.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(dup), str(dest))
-                executed_moves.append({"src": str(dup), "dst": str(dest)})
+        for copy_path in paths[1:]:
+            destination = _resolve_collision(quarantine_dir / copy_path.name, claimed)
+            claimed.add(destination)
+            planned.append((copy_path, destination))
 
-    if not dry_run:
-        _append_transaction(target_dir, "dedupe", executed_moves)
+    if dry_run or not planned:
+        return planned
 
+    quarantine_dir.mkdir(parents=True, exist_ok=True)
+    moves: list[dict[str, str]] = []
+    for src, dst in planned:
+        shutil.move(str(src), str(dst))
+        moves.append({"src": str(src), "dst": str(dst)})
+
+    log_path = root / LOG_FILENAME
+    transactions = _read_transactions(log_path)
+    transactions.append(
+        {
+            "action": "dedupe",
+            "dest_root": str(root),
+            "moves": moves,
+        }
+    )
+    _write_transactions(log_path, transactions)
     return planned
 
 
-def undo_last_transaction(target_dir: Path) -> Tuple[Optional[str], int]:
-    """Revert the most recent tidybox operation in target_dir."""
-    target_dir = target_dir.resolve()
-    log_path = target_dir / LOG_FILENAME
-    if not log_path.exists():
+def undo_last_transaction(target_dir: Path) -> tuple[Optional[str], int]:
+    """Revert the most recent organize or dedupe transaction in target_dir."""
+    source = target_dir.resolve()
+    log_path = source / LOG_FILENAME
+    transactions = _read_transactions(log_path)
+    if not transactions:
         return None, 0
 
-    history: List[Dict] = json.loads(log_path.read_text(encoding="utf-8"))
-    if not history:
-        return None, 0
+    last = transactions.pop()
+    action = last.get("action", "organize")
+    dest_root = Path(last.get("dest_root", str(source))).resolve()
+    stop_roots = {source, dest_root}
 
-    last_tx = history.pop()
     restored = 0
-
-    for move in reversed(last_tx.get("moves", [])):
+    for move in reversed(last.get("moves", [])):
         src = Path(move["src"])
         dst = Path(move["dst"])
         if dst.exists():
             src.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(dst), str(src))
+            _cleanup_empty_parents(dst.parent, stop_roots)
             restored += 1
 
-        # Clean up empty category/_duplicates folder if we emptied it
-        if dst.parent != target_dir and dst.parent.exists():
-            try:
-                dst.parent.rmdir()
-            except OSError:
-                pass
-
-    if history:
-        log_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
-    else:
-        log_path.unlink(missing_ok=True)
-
-    return last_tx.get("action"), restored
+    _write_transactions(log_path, transactions)
+    return action, restored

@@ -1,17 +1,27 @@
 categories:
-  Documents:
+  Documents/PDFs:
     - .pdf
+  Documents/Word Documents:
     - .doc
     - .docx
-    - .txt
-    - .md
+    - .odt
+    - .rtf
+  Documents/Spreadsheets:
+    - .xls
     - .xlsx
     - .csv
+    - .ods
+  Documents/Presentations:
+    - .ppt
     - .pptx
+    - .key
+  Documents/Text & Notes:
+    - .txt
+    - .md
   Images:
+    - .png
     - .jpg
     - .jpeg
-    - .png
     - .gif
     - .webp
     - .svg
@@ -26,8 +36,8 @@ categories:
     - .mp3
     - .wav
     - .flac
-    - .m4a
     - .aac
+    - .m4a
   Archives:
     - .zip
     - .tar
@@ -44,9 +54,17 @@ categories:
     - .py
     - .js
     - .ts
+    - .tsx
+    - .jsx
     - .html
     - .css
     - .json
     - .yaml
     - .yml
     - .sql
+    - .sh
+    - .c
+    - .cpp
+    - .java
+    - .rs
+    - .go
