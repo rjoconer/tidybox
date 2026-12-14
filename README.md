@@ -88,6 +88,15 @@ tidybox watch ~/Downloads --interval 30
 ```
 *(Keep the terminal window open while `watch` is running. Press `Ctrl + C` anytime to stop it.)*
 
+#### 6. Run as a Menu Bar / System Tray App (Mac & Windows)
+```bash
+# Adds a tidybox icon to your top menu bar (Mac) or bottom-right system tray (Windows)
+# Includes one-click Organize, Dedupe, Undo, and a toggleable 30-minute Auto-Watch
+tidybox tray ~/Downloads
+```
+*(Tip: Pass `--no-auto` if you want it to only check when you click the icon, or `--interval 60` to change the check timer.)*
+
+
 ---
 
 ## Good to Know

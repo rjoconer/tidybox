@@ -13,6 +13,7 @@ from tidybox.core import (
     quarantine_duplicates,
     undo_last_transaction,
 )
+from tidybox.tray import launch_tray
 from tidybox.watcher import watch_directory
 
 app = typer.Typer(
@@ -130,6 +131,21 @@ def watch(
         watch_directory(target, interval_seconds=wait_seconds, config_path=config, on_status=_log_status)
     except KeyboardInterrupt:
         console.print("\n[dim]Stopped watching.[/dim]")
+
+
+@app.command()
+def tray(
+    target: Path = typer.Argument(Path.home() / "Downloads", exists=True, file_okay=False, dir_okay=True, help="Directory to manage (defaults to ~/Downloads)."),
+    interval: int = typer.Option(30, "--interval", "-i", min=1, help="Background check interval in minutes."),
+    no_auto: bool = typer.Option(False, "--no-auto", help="Start with automatic interval checks disabled (manual clicks only)."),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", exists=True, dir_okay=False, help="Custom rules.yaml path."),
+) -> None:
+    """Launch tidybox as a menu-bar / system-tray icon."""
+    console.print(
+        f"[bold cyan]tidybox tray active[/bold cyan] for [green]{target.resolve()}[/green]. "
+        "Look for the icon in your top menu bar (Mac) or bottom-right system tray (Windows)."
+    )
+    launch_tray(target, interval_minutes=interval, auto_watch=not no_auto, config_path=config)
 
 
 if __name__ == "__main__":
