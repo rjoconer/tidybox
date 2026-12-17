@@ -37,8 +37,12 @@ jobs:
             --exclude-module pystray._xorg \
             --exclude-module pystray._gtk \
             --exclude-module pystray._appindicator \
+            --exclude-module tkinter \
+            --exclude-module _tkinter \
             --exclude-module pytest \
             --exclude-module _pytest \
+            --exclude-module unittest \
+            --exclude-module test \
             --exclude-module pydoc \
             tidybox/app_entry.py
           /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" dist/tidybox.app/Contents/Info.plist
@@ -79,6 +83,8 @@ jobs:
             --exclude-module pystray._appindicator `
             --exclude-module pytest `
             --exclude-module _pytest `
+            --exclude-module unittest `
+            --exclude-module test `
             --exclude-module pydoc `
             --hidden-import tkinter `
             --hidden-import tkinter.filedialog `

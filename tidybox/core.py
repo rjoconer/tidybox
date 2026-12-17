@@ -28,8 +28,12 @@ def _default_rules_path() -> Path:
 
 DEFAULT_RULES_PATH = _default_rules_path()
 LOG_FILENAME = ".tidybox_log.json"
+HASH_CACHE_PATH = Path.home() / ".tidybox_hashcache.json"
 CHUNK_SIZE = 65536
+LARGE_FILE_THRESHOLD = CHUNK_SIZE * 2
+MAX_HASH_CACHE_ENTRIES = 2000
 
+_CASE_INSENSITIVE_FS = sys.platform in {"darwin", "win32"}
 _RULES_CACHE: dict[Path, tuple[int, dict[str, str]]] = {}
 
 
@@ -116,58 +120,81 @@ def _iter_candidate_files(
     top_roots: set[str],
     recursive: bool,
 ) -> list[tuple[Path, float]]:
-    """Collect candidate (file_path, mtime) pairs while pruning managed/hidden trees early."""
+    """Collect candidate (file_path, mtime) pairs via os.scandir while pruning managed/hidden trees."""
     candidates: list[tuple[Path, float]] = []
+    stack: list[tuple[Path, bool]] = [(source, True)]
 
-    if not recursive:
-        with os.scandir(source) as it:
-            for entry in it:
-                if entry.name.startswith(".") or not entry.is_file():
-                    continue
-                try:
-                    mtime = entry.stat().st_mtime
-                except OSError:
-                    continue
-                candidates.append((Path(entry.path), mtime))
-        candidates.sort(key=lambda pair: str(pair[0]).lower())
-        return candidates
-
-    for dirpath, dirnames, filenames in os.walk(source, topdown=True, followlinks=False):
-        current_root = Path(dirpath)
-        if current_root == source:
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if not d.startswith(".")
-                and d not in top_roots
-                and not _is_month_year_folder(d)
-            ]
-        else:
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-
-        for fname in filenames:
-            if fname.startswith("."):
-                continue
-            file_path = current_root / fname
-            try:
-                if not file_path.is_file():
-                    continue
-                mtime = file_path.stat().st_mtime
-            except OSError:
-                continue
-            candidates.append((file_path, mtime))
+    while stack:
+        current_dir, is_root = stack.pop()
+        try:
+            with os.scandir(current_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if not recursive:
+                                continue
+                            if is_root and (name in top_roots or _is_month_year_folder(name)):
+                                continue
+                            stack.append((Path(entry.path), False))
+                        elif entry.is_file(follow_symlinks=False):
+                            mtime = entry.stat(follow_symlinks=False).st_mtime
+                            candidates.append((Path(entry.path), mtime))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
 
     candidates.sort(key=lambda pair: str(pair[0]).lower())
     return candidates
 
 
-def _resolve_collision(target_path: Path, claimed: set[Path]) -> Path:
+def _norm_name(name: str) -> str:
+    return name.lower() if _CASE_INSENSITIVE_FS else name
+
+
+def _get_existing_names(folder: Path, dir_cache: dict[Path, set[str]]) -> set[str]:
+    names = dir_cache.get(folder)
+    if names is None:
+        names = set()
+        if folder.is_dir():
+            try:
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        names.add(_norm_name(entry.name))
+            except OSError:
+                pass
+        dir_cache[folder] = names
+    return names
+
+
+def _resolve_collision(
+    target_path: Path,
+    claimed: set[Path],
+    dir_cache: Optional[dict[Path, set[str]]] = None,
+) -> Path:
     """Append ' (1)', ' (2)', etc. if target_path already exists or is claimed."""
+    if dir_cache is None:
+        candidate = target_path
+        counter = 1
+        while candidate.exists() or candidate in claimed:
+            candidate = target_path.with_name(
+                f"{target_path.stem} ({counter}){target_path.suffix}"
+            )
+            counter += 1
+        return candidate
+
+    existing = _get_existing_names(target_path.parent, dir_cache)
     candidate = target_path
     counter = 1
-    while candidate.exists() or candidate in claimed:
-        candidate = target_path.with_name(f"{target_path.stem} ({counter}){target_path.suffix}")
+    while _norm_name(candidate.name) in existing or candidate in claimed:
+        candidate = target_path.with_name(
+            f"{target_path.stem} ({counter}){target_path.suffix}"
+        )
         counter += 1
+    existing.add(_norm_name(candidate.name))
     return candidate
 
 
@@ -230,6 +257,7 @@ def organize_directory(
 
     planned: list[tuple[Path, Path, str]] = []
     claimed: set[Path] = set()
+    dir_cache: dict[Path, set[str]] = {}
     now_dt = datetime.now()
 
     for item, mtime_ts in _iter_candidate_files(source, top_roots, recursive):
@@ -250,7 +278,7 @@ def organize_directory(
         if item.parent == target_folder:
             continue
 
-        destination = _resolve_collision(target_folder / item.name, claimed)
+        destination = _resolve_collision(target_folder / item.name, claimed, dir_cache)
         claimed.add(destination)
         planned.append((item, destination, category))
 
@@ -302,62 +330,113 @@ def _partial_sha256(file_path: Path, file_size: int) -> str:
     return hasher.hexdigest()
 
 
+def _load_hash_cache() -> dict[str, list]:
+    if not HASH_CACHE_PATH.exists():
+        return {}
+    try:
+        data = json.loads(HASH_CACHE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        return {}
+    return {}
+
+
+def _save_hash_cache(cache: dict[str, list]) -> None:
+    if len(cache) > MAX_HASH_CACHE_ENTRIES:
+        excess = len(cache) - MAX_HASH_CACHE_ENTRIES
+        for key in list(cache.keys())[:excess]:
+            cache.pop(key, None)
+    try:
+        HASH_CACHE_PATH.write_text(json.dumps(cache), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def find_duplicates(target_dir: Path, recursive: bool = True) -> dict[str, list[Path]]:
-    """Identify exact duplicate files using size + partial pre-hash + full SHA-256 hashing."""
+    """Identify exact duplicate files using size + partial pre-hash + cached SHA-256 hashing."""
     root = target_dir.resolve()
-    by_size: dict[int, list[Path]] = defaultdict(list)
+    by_size: dict[int, list[tuple[Path, int]]] = defaultdict(list)
+    stack: list[Path] = [root]
 
-    if not recursive:
-        with os.scandir(root) as it:
-            for entry in it:
-                if entry.name.startswith(".") or not entry.is_file():
-                    continue
-                try:
-                    by_size[entry.stat().st_size].append(Path(entry.path))
-                except OSError:
-                    continue
-    else:
-        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-            dirnames[:] = [d for d in dirnames if d != "_duplicates"]
-            current_root = Path(dirpath)
-            for fname in filenames:
-                if fname.startswith("."):
-                    continue
-                path = current_root / fname
-                try:
-                    if not path.is_file():
+    while stack:
+        current_dir = stack.pop()
+        try:
+            with os.scandir(current_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith("."):
                         continue
-                    by_size[path.stat().st_size].append(path)
-                except OSError:
-                    continue
-
-    duplicates: dict[str, list[Path]] = {}
-    for file_size, paths in by_size.items():
-        if len(paths) < 2:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if recursive and name != "_duplicates":
+                                stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            by_size[st.st_size].append((Path(entry.path), st.st_mtime_ns))
+                    except OSError:
+                        continue
+        except OSError:
             continue
 
-        sorted_paths = sorted(paths, key=lambda p: str(p))
-        if file_size > CHUNK_SIZE * 2:
-            by_partial: dict[str, list[Path]] = defaultdict(list)
-            for path in sorted_paths:
+    hash_cache: Optional[dict[str, list]] = None
+    cache_dirty = False
+    duplicates: dict[str, list[Path]] = {}
+
+    for file_size, entries in by_size.items():
+        if len(entries) < 2:
+            continue
+
+        sorted_entries = sorted(entries, key=lambda pair: str(pair[0]))
+        is_large = file_size > LARGE_FILE_THRESHOLD
+
+        if is_large:
+            by_partial: dict[str, list[tuple[Path, int]]] = defaultdict(list)
+            for path, mtime_ns in sorted_entries:
                 try:
-                    by_partial[_partial_sha256(path, file_size)].append(path)
+                    by_partial[_partial_sha256(path, file_size)].append((path, mtime_ns))
                 except OSError:
                     continue
             candidate_groups = [group for group in by_partial.values() if len(group) > 1]
         else:
-            candidate_groups = [sorted_paths]
+            candidate_groups = [sorted_entries]
 
         for group in candidate_groups:
             by_hash: dict[str, list[Path]] = defaultdict(list)
-            for path in group:
-                try:
-                    by_hash[compute_sha256(path)].append(path)
-                except OSError:
-                    continue
+            for path, mtime_ns in group:
+                digest: Optional[str] = None
+                cache_key = str(path)
+
+                if is_large:
+                    if hash_cache is None:
+                        hash_cache = _load_hash_cache()
+                    cached = hash_cache.get(cache_key)
+                    if (
+                        isinstance(cached, list)
+                        and len(cached) == 3
+                        and cached[0] == file_size
+                        and cached[1] == mtime_ns
+                        and isinstance(cached[2], str)
+                    ):
+                        digest = cached[2]
+
+                if digest is None:
+                    try:
+                        digest = compute_sha256(path)
+                    except OSError:
+                        continue
+                    if is_large and hash_cache is not None:
+                        hash_cache[cache_key] = [file_size, mtime_ns, digest]
+                        cache_dirty = True
+
+                by_hash[digest].append(path)
+
             for digest, matching in by_hash.items():
                 if len(matching) > 1:
                     duplicates[digest] = matching
+
+    if cache_dirty and hash_cache is not None:
+        _save_hash_cache(hash_cache)
 
     return duplicates
 
@@ -372,10 +451,13 @@ def quarantine_duplicates(
     quarantine_dir = root / "_duplicates"
     planned: list[tuple[Path, Path]] = []
     claimed: set[Path] = set()
+    dir_cache: dict[Path, set[str]] = {}
 
     for paths in duplicates.values():
         for copy_path in paths[1:]:
-            destination = _resolve_collision(quarantine_dir / copy_path.name, claimed)
+            destination = _resolve_collision(
+                quarantine_dir / copy_path.name, claimed, dir_cache
+            )
             claimed.add(destination)
             planned.append((copy_path, destination))
 
