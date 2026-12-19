@@ -10,14 +10,18 @@ from typing import Callable, Optional
 import pystray
 from PIL import Image, ImageDraw
 
-from tidybox.core import parse_date_bound, undo_last_transaction
-from tidybox.watcher import run_watch_cycle
+from tidybox.core import (
+    _atomic_write_text,
+    parse_date_bound,
+    undo_last_transaction,
+)
+from tidybox.watcher import (
+    DebouncedFolderWatcher,
+    _compute_ignore_roots,
+    run_watch_cycle,
+)
 
 PREFS_PATH = Path.home() / ".tidybox_prefs.json"
-
-
-def _escape_applescript(text: str) -> str:
-    return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _format_dir_path(path_str: Optional[str], empty_label: str) -> str:
@@ -57,19 +61,26 @@ def _save_prefs(state: dict) -> None:
         "recursive": state["recursive"],
         "auto_watch": state["auto_watch"],
     }
-    PREFS_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(PREFS_PATH, json.dumps(payload, indent=2))
 
 
 def _notify(title: str, message: str) -> None:
     """Display a lightweight native alert for manual tray actions."""
     if platform.system() == "Darwin":
-        safe_msg = _escape_applescript(message)
-        safe_title = _escape_applescript(title)
         script = (
+            "on run argv\n"
             "activate\n"
-            f'display dialog "{safe_msg}" with title "{safe_title}" buttons {{"OK"}} default button "OK"'
+            "set msgText to item 1 of argv\n"
+            "set titleText to item 2 of argv\n"
+            'display dialog msgText with title titleText buttons {"OK"} default button "OK"\n'
+            "end run"
         )
-        subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        subprocess.run(
+            ["osascript", "-e", script, "--", message, title],
+            capture_output=True,
+            text=True,
+        )
         return
 
     try:
@@ -88,18 +99,17 @@ def _notify(title: str, message: str) -> None:
 def _prompt_text(title: str, prompt_text: str, default_text: str = "") -> Optional[str]:
     """Prompt the user for a short text input using a native dialog. Returns None if cancelled."""
     if platform.system() == "Darwin":
-        safe_msg = _escape_applescript(prompt_text)
-        safe_title = _escape_applescript(title)
-        safe_default = _escape_applescript(default_text)
         script = (
+            "on run argv\n"
             "activate\n"
-            f'display dialog "{safe_msg}" '
-            f'default answer "{safe_default}" '
-            f'with title "{safe_title}" '
-            'buttons {"Cancel", "Save"} default button "Save"'
+            "set msgText to item 1 of argv\n"
+            "set defaultVal to item 2 of argv\n"
+            "set titleText to item 3 of argv\n"
+            'display dialog msgText default answer defaultVal with title titleText buttons {"Cancel", "Save"} default button "Save"\n'
+            "end run"
         )
         result = subprocess.run(
-            ["osascript", "-e", script],
+            ["osascript", "-e", script, "--", prompt_text, default_text, title],
             capture_output=True,
             text=True,
         )
@@ -127,21 +137,22 @@ def _prompt_text(title: str, prompt_text: str, default_text: str = "") -> Option
 def _pick_folder(prompt_text: str, initial_dir: Optional[Path] = None) -> Optional[Path]:
     """Open a native OS directory picker dialog and return the chosen Path (or None if cancelled)."""
     if platform.system() == "Darwin":
-        safe_prompt = _escape_applescript(prompt_text)
-        default_loc = (
-            f' default location POSIX file "{_escape_applescript(str(initial_dir))}"'
-            if initial_dir and initial_dir.exists()
-            else ""
-        )
         script = (
+            "on run argv\n"
             "activate\n"
-            f'POSIX path of (choose folder with prompt "{safe_prompt}"{default_loc})'
+            "set promptText to item 1 of argv\n"
+            "if (count of argv) > 1 then\n"
+            "    set defaultLoc to (POSIX file (item 2 of argv)) as alias\n"
+            "    return POSIX path of (choose folder with prompt promptText default location defaultLoc)\n"
+            "else\n"
+            "    return POSIX path of (choose folder with prompt promptText)\n"
+            "end if\n"
+            "end run"
         )
-        result = subprocess.run(
-            ["osascript", "-e", script],
-            capture_output=True,
-            text=True,
-        )
+        cmd = ["osascript", "-e", script, "--", prompt_text]
+        if initial_dir and initial_dir.is_dir():
+            cmd.append(str(initial_dir))
+        result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode == 0 and result.stdout.strip():
             return Path(result.stdout.strip()).resolve()
         return None
@@ -193,7 +204,7 @@ def launch_tray(
     watch_end: Optional[str] = None,
     recursive: Optional[bool] = None,
 ) -> None:
-    """Run tidybox in the OS menu bar / system tray with directory pickers, date filters, and timetables."""
+    """Run tidybox in the OS menu bar / system tray with live event watching, pickers, and timetables."""
     saved = _load_prefs()
 
     resolved_source = (
@@ -223,7 +234,32 @@ def launch_tray(
 
     interval_seconds = max(60, interval_minutes * 60)
     stop_event = threading.Event()
+    wake_event = threading.Event()
     dialog_lock = threading.Lock()
+    watcher_state = {"live": False}
+
+    folder_watcher = DebouncedFolderWatcher(
+        on_change=wake_event.set,
+        debounce_seconds=3.0,
+    )
+
+    def _current_source() -> Path:
+        return Path(state["source_dir"])
+
+    def _current_dest() -> Optional[Path]:
+        return Path(state["dest_dir"]) if state["dest_dir"] else None
+
+    def _sync_watcher() -> None:
+        """Start, reconfigure, or stop the native OS event watcher to match current state."""
+        if state["auto_watch"]:
+            watcher_state["live"] = folder_watcher.start(
+                _current_source(),
+                recursive=state["recursive"],
+                ignore_roots=_compute_ignore_roots(config_path),
+            )
+        else:
+            folder_watcher.stop()
+            watcher_state["live"] = False
 
     def _run_async(
         fn: Callable[[pystray.Icon], None],
@@ -242,12 +278,6 @@ def launch_tray(
 
         return _handler
 
-    def _current_source() -> Path:
-        return Path(state["source_dir"])
-
-    def _current_dest() -> Optional[Path]:
-        return Path(state["dest_dir"]) if state["dest_dir"] else None
-
     def _on_select_source(icon: pystray.Icon) -> None:
         chosen = _pick_folder(
             "Select the source directory for tidybox to check:",
@@ -256,6 +286,7 @@ def launch_tray(
         if chosen and chosen.is_dir():
             state["source_dir"] = str(chosen)
             _save_prefs(state)
+            _sync_watcher()
             icon.title = f"tidybox ({_format_dir_path(str(chosen), '')})"
             icon.update_menu()
             _notify("tidybox", f"Check directory set to:\n{chosen}")
@@ -352,6 +383,7 @@ def launch_tray(
         state["watch_end"] = new_end
         state["auto_watch"] = True
         _save_prefs(state)
+        _sync_watcher()
         icon.update_menu()
         _notify(
             "tidybox",
@@ -368,16 +400,17 @@ def launch_tray(
     def _on_check_now(icon: pystray.Icon) -> None:
         src = _current_source()
         dst = _current_dest()
-        status = run_watch_cycle(
-            src,
-            config_path=config_path,
-            dest_dir=dst,
-            dated=state["dated"],
-            date_by=state["date_by"],
-            file_from=state["file_from"],
-            file_to=state["file_to"],
-            recursive=state["recursive"],
-        )
+        with folder_watcher.suppressed():
+            status = run_watch_cycle(
+                src,
+                config_path=config_path,
+                dest_dir=dst,
+                dated=state["dated"],
+                date_by=state["date_by"],
+                file_from=state["file_from"],
+                file_to=state["file_to"],
+                recursive=state["recursive"],
+            )
         if status == "empty":
             _notify("tidybox", f"No matching unorganized files found in '{_format_dir_path(str(src), src.name)}'.")
         elif status == "organized":
@@ -388,16 +421,18 @@ def launch_tray(
         from tidybox.core import find_duplicates, quarantine_duplicates
 
         src = _current_source()
-        dups = find_duplicates(src)
-        if not dups:
-            _notify("tidybox", f"No exact duplicates found in '{_format_dir_path(str(src), src.name)}'.")
-            return
-        moves = quarantine_duplicates(src, dups)
+        with folder_watcher.suppressed():
+            dups = find_duplicates(src)
+            if not dups:
+                _notify("tidybox", f"No exact duplicates found in '{_format_dir_path(str(src), src.name)}'.")
+                return
+            moves = quarantine_duplicates(src, dups)
         _notify("tidybox", f"Moved {len(moves)} duplicate(s) into '{src.name}/_duplicates/'.")
 
     def _on_undo(icon: pystray.Icon) -> None:
         src = _current_source()
-        action, restored = undo_last_transaction(src)
+        with folder_watcher.suppressed():
+            action, restored = undo_last_transaction(src)
         if not action:
             _notify("tidybox", f"Nothing to undo for '{_format_dir_path(str(src), src.name)}'.")
         else:
@@ -406,6 +441,8 @@ def launch_tray(
     def _toggle_recursive(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         state["recursive"] = not state["recursive"]
         _save_prefs(state)
+        _sync_watcher()
+        icon.update_menu()
 
     def _toggle_dated(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         state["dated"] = not state["dated"]
@@ -418,10 +455,16 @@ def launch_tray(
     def _toggle_auto_watch(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         state["auto_watch"] = not state["auto_watch"]
         _save_prefs(state)
+        _sync_watcher()
+        icon.update_menu()
 
     def _on_quit(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         stop_event.set()
+        wake_event.set()
+        folder_watcher.stop()
         icon.stop()
+
+    _sync_watcher()
 
     menu = pystray.Menu(
         pystray.MenuItem(
@@ -474,7 +517,11 @@ def launch_tray(
             checked=lambda item: state["date_by"] == "modified",
         ),
         pystray.MenuItem(
-            f"Auto-Watch (Every {interval_minutes}m)",
+            lambda item: (
+                "Auto-Watch (Live Events)"
+                if watcher_state["live"]
+                else f"Auto-Watch (Every {interval_minutes}m)"
+            ),
             _toggle_auto_watch,
             checked=lambda item: state["auto_watch"],
         ),
@@ -490,24 +537,41 @@ def launch_tray(
     )
 
     def _background_scheduler() -> None:
-        while not stop_event.wait(interval_seconds):
-            if state["auto_watch"] and not dialog_lock.locked():
-                status = run_watch_cycle(
-                    _current_source(),
-                    config_path=config_path,
-                    dest_dir=_current_dest(),
-                    dated=state["dated"],
-                    date_by=state["date_by"],
-                    file_from=state["file_from"],
-                    file_to=state["file_to"],
-                    watch_start=state["watch_start"],
-                    watch_end=state["watch_end"],
-                    recursive=state["recursive"],
-                )
+        while not stop_event.is_set():
+            wake_event.wait(interval_seconds)
+            wake_event.clear()
+            if stop_event.is_set():
+                break
+            if not state["auto_watch"]:
+                continue
+            if not dialog_lock.acquire(blocking=False):
+                continue
+            try:
+                with folder_watcher.suppressed():
+                    status = run_watch_cycle(
+                        _current_source(),
+                        config_path=config_path,
+                        dest_dir=_current_dest(),
+                        dated=state["dated"],
+                        date_by=state["date_by"],
+                        file_from=state["file_from"],
+                        file_to=state["file_to"],
+                        watch_start=state["watch_start"],
+                        watch_end=state["watch_end"],
+                        recursive=state["recursive"],
+                    )
                 if status == "after_window":
                     state["auto_watch"] = False
                     _save_prefs(state)
+                    _sync_watcher()
                     icon.update_menu()
+            finally:
+                dialog_lock.release()
 
     threading.Thread(target=_background_scheduler, daemon=True).start()
-    icon.run()
+    try:
+        icon.run()
+    finally:
+        stop_event.set()
+        wake_event.set()
+        folder_watcher.stop()

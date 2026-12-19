@@ -33,6 +33,15 @@ jobs:
             --icon build_assets/icon.icns \
             --add-data "rules.yaml:." \
             --collect-submodules pystray \
+            --hidden-import watchdog.observers.fsevents \
+            --hidden-import _watchdog_fsevents \
+            --hidden-import watchdog.observers.kqueue \
+            --hidden-import watchdog.observers.polling \
+            --exclude-module watchdog.observers.inotify \
+            --exclude-module watchdog.observers.inotify_buffer \
+            --exclude-module watchdog.observers.inotify_c \
+            --exclude-module watchdog.observers.read_directory_changes \
+            --exclude-module watchdog.observers.winapi \
             --exclude-module pystray._win32 \
             --exclude-module pystray._xorg \
             --exclude-module pystray._gtk \
@@ -77,6 +86,14 @@ jobs:
             --icon build_assets/icon.ico `
             --add-data "rules.yaml;." `
             --collect-submodules pystray `
+            --hidden-import watchdog.observers.read_directory_changes `
+            --hidden-import watchdog.observers.winapi `
+            --hidden-import watchdog.observers.polling `
+            --exclude-module watchdog.observers.fsevents `
+            --exclude-module watchdog.observers.kqueue `
+            --exclude-module watchdog.observers.inotify `
+            --exclude-module watchdog.observers.inotify_buffer `
+            --exclude-module watchdog.observers.inotify_c `
             --exclude-module pystray._darwin `
             --exclude-module pystray._xorg `
             --exclude-module pystray._gtk `
