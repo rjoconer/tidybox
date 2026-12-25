@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import inspect
 import os
-import platform
-import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -13,11 +11,12 @@ from typing import Callable, Iterator, Optional
 
 from tidybox.core import (
     _is_month_year_folder,
-    is_temporary_name,
     load_extension_map,
     organize_directory,
     parse_date_bound,
 )
+from tidybox.dialogs import prompt_user_confirmation
+from tidybox.safety import is_temporary_name
 
 try:
     from watchdog.events import FileSystemEvent, FileSystemEventHandler
@@ -29,56 +28,6 @@ except ImportError:  # pragma: no cover - graceful polling fallback
 
 _EMPTY_SCAN_CACHE: dict[tuple[object, ...], int] = {}
 _MTIME_SETTLE_NS = 2_000_000_000
-
-
-def prompt_user_confirmation(
-    target_dir: Path,
-    file_count: int,
-    dest_dir: Optional[Path] = None,
-) -> bool:
-    """Show a native OS confirmation dialog before organizing files."""
-    title = "tidybox"
-    dest_note = (
-        f" into '{dest_dir.name}'"
-        if dest_dir is not None and dest_dir.resolve() != target_dir.resolve()
-        else ""
-    )
-    message = (
-        f"tidybox found {file_count} unorganized file(s) in '{target_dir.name}'.\n\n"
-        f"Would you like to organize them{dest_note} now?"
-    )
-
-    system = platform.system()
-
-    if system == "Darwin":
-        script = (
-            "on run argv\n"
-            "activate\n"
-            "set msgText to item 1 of argv\n"
-            "set titleText to item 2 of argv\n"
-            'display dialog msgText with title titleText buttons {"Skip", "Organize"} default button "Organize"\n'
-            "end run"
-        )
-        result = subprocess.run(
-            ["osascript", "-e", script, "--", message, title],
-            capture_output=True,
-            text=True,
-        )
-        return result.returncode == 0 and "Organize" in result.stdout
-
-    try:
-        import tkinter as tk
-        from tkinter import messagebox
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        approved = messagebox.askyesno(title, message)
-        root.destroy()
-        return bool(approved)
-    except Exception:
-        answer = input(f"{message} [y/N]: ").strip().lower()
-        return answer in {"y", "yes"}
 
 
 def _call_prompt(

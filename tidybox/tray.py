@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import platform
-import subprocess
 import threading
 from pathlib import Path
 from typing import Callable, Optional
@@ -10,12 +8,10 @@ from typing import Callable, Optional
 import pystray
 from PIL import Image, ImageDraw
 
-from tidybox.core import (
-    _atomic_write_text,
-    parse_date_bound,
-    undo_last_transaction,
-    validate_safe_directory,
-)
+from tidybox.core import parse_date_bound, undo_last_transaction
+from tidybox.dedupe import find_duplicates, quarantine_duplicates
+from tidybox.dialogs import notify, pick_folder, prompt_text
+from tidybox.safety import atomic_write_text, validate_safe_directory
 from tidybox.watcher import (
     DebouncedFolderWatcher,
     _compute_ignore_roots,
@@ -63,116 +59,7 @@ def _save_prefs(state: dict) -> None:
         "auto_watch": state["auto_watch"],
     }
     PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(PREFS_PATH, json.dumps(payload, indent=2))
-
-
-def _notify(title: str, message: str) -> None:
-    """Display a lightweight native alert for manual tray actions."""
-    if platform.system() == "Darwin":
-        script = (
-            "on run argv\n"
-            "activate\n"
-            "set msgText to item 1 of argv\n"
-            "set titleText to item 2 of argv\n"
-            'display dialog msgText with title titleText buttons {"OK"} default button "OK"\n'
-            "end run"
-        )
-        subprocess.run(
-            ["osascript", "-e", script, "--", message, title],
-            capture_output=True,
-            text=True,
-        )
-        return
-
-    try:
-        import tkinter as tk
-        from tkinter import messagebox
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        messagebox.showinfo(title, message)
-        root.destroy()
-    except Exception:
-        print(f"[{title}] {message}")
-
-
-def _prompt_text(title: str, prompt_text: str, default_text: str = "") -> Optional[str]:
-    """Prompt the user for a short text input using a native dialog. Returns None if cancelled."""
-    if platform.system() == "Darwin":
-        script = (
-            "on run argv\n"
-            "activate\n"
-            "set msgText to item 1 of argv\n"
-            "set defaultVal to item 2 of argv\n"
-            "set titleText to item 3 of argv\n"
-            'display dialog msgText default answer defaultVal with title titleText buttons {"Cancel", "Save"} default button "Save"\n'
-            "end run"
-        )
-        result = subprocess.run(
-            ["osascript", "-e", script, "--", prompt_text, default_text, title],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            return None
-        marker = "text returned:"
-        if marker in result.stdout:
-            return result.stdout.split(marker, 1)[1].strip()
-        return ""
-
-    try:
-        import tkinter as tk
-        from tkinter import simpledialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        answer = simpledialog.askstring(title, prompt_text, initialvalue=default_text)
-        root.destroy()
-        return answer
-    except Exception:
-        return None
-
-
-def _pick_folder(prompt_text: str, initial_dir: Optional[Path] = None) -> Optional[Path]:
-    """Open a native OS directory picker dialog and return the chosen Path (or None if cancelled)."""
-    if platform.system() == "Darwin":
-        script = (
-            "on run argv\n"
-            "activate\n"
-            "set promptText to item 1 of argv\n"
-            "if (count of argv) > 1 then\n"
-            "    set defaultLoc to (POSIX file (item 2 of argv)) as alias\n"
-            "    return POSIX path of (choose folder with prompt promptText default location defaultLoc)\n"
-            "else\n"
-            "    return POSIX path of (choose folder with prompt promptText)\n"
-            "end if\n"
-            "end run"
-        )
-        cmd = ["osascript", "-e", script, "--", prompt_text]
-        if initial_dir and initial_dir.is_dir():
-            cmd.append(str(initial_dir))
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode == 0 and result.stdout.strip():
-            return Path(result.stdout.strip()).resolve()
-        return None
-
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        chosen = filedialog.askdirectory(
-            title=prompt_text,
-            initialdir=str(initial_dir) if initial_dir else str(Path.home()),
-        )
-        root.destroy()
-        return Path(chosen).resolve() if chosen else None
-    except Exception:
-        return None
+    atomic_write_text(PREFS_PATH, json.dumps(payload, indent=2))
 
 
 def _create_tray_icon() -> Image.Image:
@@ -280,7 +167,7 @@ def launch_tray(
         return _handler
 
     def _on_select_source(icon: pystray.Icon) -> None:
-        chosen = _pick_folder(
+        chosen = pick_folder(
             "Select the source directory for tidybox to check:",
             _current_source(),
         )
@@ -288,18 +175,18 @@ def launch_tray(
             try:
                 chosen = validate_safe_directory(chosen)
             except ValueError as exc:
-                _notify("tidybox - Protected Directory", str(exc))
+                notify("tidybox - Protected Directory", str(exc))
                 return
             state["source_dir"] = str(chosen)
             _save_prefs(state)
             _sync_watcher()
             icon.title = f"tidybox ({_format_dir_path(str(chosen), '')})"
             icon.update_menu()
-            _notify("tidybox", f"Check directory set to:\n{chosen}")
+            notify("tidybox", f"Check directory set to:\n{chosen}")
 
     def _on_select_dest(icon: pystray.Icon) -> None:
         start = _current_dest() or _current_source()
-        chosen = _pick_folder(
+        chosen = pick_folder(
             "Select the save directory for organized files:",
             start,
         )
@@ -307,28 +194,28 @@ def launch_tray(
             try:
                 chosen = validate_safe_directory(chosen)
             except ValueError as exc:
-                _notify("tidybox - Protected Directory", str(exc))
+                notify("tidybox - Protected Directory", str(exc))
                 return
             state["dest_dir"] = str(chosen)
             _save_prefs(state)
             icon.update_menu()
-            _notify("tidybox", f"Save directory set to:\n{chosen}")
+            notify("tidybox", f"Save directory set to:\n{chosen}")
 
     def _on_reset_dest(icon: pystray.Icon) -> None:
         state["dest_dir"] = None
         _save_prefs(state)
         icon.update_menu()
-        _notify("tidybox", "Save directory reset: files will be organized inside the source directory.")
+        notify("tidybox", "Save directory reset: files will be organized inside the source directory.")
 
     def _on_set_file_dates(icon: pystray.Icon) -> None:
-        start_in = _prompt_text(
+        start_in = prompt_text(
             "tidybox - File Date Filter",
             "Enter START file date (YYYY-MM-DD), or leave blank for no lower limit:",
             state["file_from"] or "",
         )
         if start_in is None:
             return
-        end_in = _prompt_text(
+        end_in = prompt_text(
             "tidybox - File Date Filter",
             "Enter END file date (YYYY-MM-DD), or leave blank for no upper limit:",
             state["file_to"] or "",
@@ -344,14 +231,14 @@ def launch_tray(
             if start_dt and end_dt and start_dt > end_dt:
                 raise ValueError("Start date cannot be after end date.")
         except ValueError as exc:
-            _notify("tidybox - Invalid Date", str(exc))
+            notify("tidybox - Invalid Date", str(exc))
             return
 
         state["file_from"] = new_from
         state["file_to"] = new_to
         _save_prefs(state)
         icon.update_menu()
-        _notify(
+        notify(
             "tidybox",
             f"File date filter set to: {_format_range(new_from, new_to, 'All Dates')}",
         )
@@ -361,17 +248,17 @@ def launch_tray(
         state["file_to"] = None
         _save_prefs(state)
         icon.update_menu()
-        _notify("tidybox", "File date filter cleared (all file dates will be included).")
+        notify("tidybox", "File date filter cleared (all file dates will be included).")
 
     def _on_set_timetable(icon: pystray.Icon) -> None:
-        start_in = _prompt_text(
+        start_in = prompt_text(
             "tidybox - Scan Timetable",
             "Enter scan START date (YYYY-MM-DD or YYYY-MM-DD HH:MM), or leave blank to start immediately:",
             state["watch_start"] or "",
         )
         if start_in is None:
             return
-        end_in = _prompt_text(
+        end_in = prompt_text(
             "tidybox - Scan Timetable",
             "Enter scan END date (YYYY-MM-DD or YYYY-MM-DD HH:MM), or leave blank for no end date:",
             state["watch_end"] or "",
@@ -387,7 +274,7 @@ def launch_tray(
             if start_dt and end_dt and start_dt > end_dt:
                 raise ValueError("Scan start date cannot be after scan end date.")
         except ValueError as exc:
-            _notify("tidybox - Invalid Date", str(exc))
+            notify("tidybox - Invalid Date", str(exc))
             return
 
         state["watch_start"] = new_start
@@ -396,7 +283,7 @@ def launch_tray(
         _save_prefs(state)
         _sync_watcher()
         icon.update_menu()
-        _notify(
+        notify(
             "tidybox",
             f"Scan timetable set to: {_format_range(new_start, new_end, 'Always Active')}",
         )
@@ -406,7 +293,7 @@ def launch_tray(
         state["watch_end"] = None
         _save_prefs(state)
         icon.update_menu()
-        _notify("tidybox", "Scan timetable cleared (auto-watch runs whenever enabled).")
+        notify("tidybox", "Scan timetable cleared (auto-watch runs whenever enabled).")
 
     def _on_check_now(icon: pystray.Icon) -> None:
         src = _current_source()
@@ -424,38 +311,36 @@ def launch_tray(
                     recursive=state["recursive"],
                 )
         except ValueError as exc:
-            _notify("tidybox - Protected Directory", str(exc))
+            notify("tidybox - Protected Directory", str(exc))
             return
         if status == "empty":
-            _notify("tidybox", f"No matching unorganized files found in '{_format_dir_path(str(src), src.name)}'.")
+            notify("tidybox", f"No matching unorganized files found in '{_format_dir_path(str(src), src.name)}'.")
         elif status == "organized":
             where = _format_dir_path(str(dst), dst.name) if dst else _format_dir_path(str(src), src.name)
-            _notify("tidybox", f"Organized matching files into '{where}'.")
+            notify("tidybox", f"Organized matching files into '{where}'.")
 
     def _on_dedupe_now(icon: pystray.Icon) -> None:
-        from tidybox.core import find_duplicates, quarantine_duplicates
-
         src = _current_source()
         try:
             with folder_watcher.suppressed():
                 dups = find_duplicates(src)
                 if not dups:
-                    _notify("tidybox", f"No exact duplicates found in '{_format_dir_path(str(src), src.name)}'.")
+                    notify("tidybox", f"No exact duplicates found in '{_format_dir_path(str(src), src.name)}'.")
                     return
                 moves = quarantine_duplicates(src, dups)
         except ValueError as exc:
-            _notify("tidybox - Protected Directory", str(exc))
+            notify("tidybox - Protected Directory", str(exc))
             return
-        _notify("tidybox", f"Moved {len(moves)} duplicate(s) into '{src.name}/_duplicates/'.")
+        notify("tidybox", f"Moved {len(moves)} duplicate(s) into '{src.name}/_duplicates/'.")
 
     def _on_undo(icon: pystray.Icon) -> None:
         src = _current_source()
         with folder_watcher.suppressed():
             action, restored = undo_last_transaction(src)
         if not action:
-            _notify("tidybox", f"Nothing to undo for '{_format_dir_path(str(src), src.name)}'.")
+            notify("tidybox", f"Nothing to undo for '{_format_dir_path(str(src), src.name)}'.")
         else:
-            _notify("tidybox", f"Reverted '{action}': restored {restored} file(s).")
+            notify("tidybox", f"Reverted '{action}': restored {restored} file(s).")
 
     def _toggle_recursive(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         state["recursive"] = not state["recursive"]
