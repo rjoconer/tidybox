@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tidybox"
-version = "0.4.3"
+version = "0.4.4"
 description = "Cross-platform smart file organizer and SHA-256 deduplicator CLI with rollback support."
 readme = "README.md"
 requires-python = ">=3.11"

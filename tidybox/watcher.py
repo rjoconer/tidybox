@@ -13,6 +13,7 @@ from typing import Callable, Iterator, Optional
 
 from tidybox.core import (
     _is_month_year_folder,
+    is_temporary_name,
     load_extension_map,
     organize_directory,
     parse_date_bound,
@@ -114,10 +115,18 @@ class _TidyboxEventHandler(FileSystemEventHandler):
         self._owner = owner
 
     def on_created(self, event: FileSystemEvent) -> None:
-        self._owner._handle_event(getattr(event, "src_path", None), bool(getattr(event, "is_directory", False)), is_modify=False)
+        self._owner._handle_event(
+            getattr(event, "src_path", None),
+            bool(getattr(event, "is_directory", False)),
+            is_modify=False,
+        )
 
     def on_modified(self, event: FileSystemEvent) -> None:
-        self._owner._handle_event(getattr(event, "src_path", None), bool(getattr(event, "is_directory", False)), is_modify=True)
+        self._owner._handle_event(
+            getattr(event, "src_path", None),
+            bool(getattr(event, "is_directory", False)),
+            is_modify=True,
+        )
 
     def on_moved(self, event: FileSystemEvent) -> None:
         is_dir = bool(getattr(event, "is_directory", False))
@@ -265,7 +274,7 @@ class DebouncedFolderWatcher:
         parts = Path(rel).parts
         if not parts or parts[0] == "..":
             return False
-        if any(part.startswith(".") for part in parts):
+        if any(part.startswith(".") or is_temporary_name(part) for part in parts):
             return False
         if not recursive and len(parts) > 1:
             return False

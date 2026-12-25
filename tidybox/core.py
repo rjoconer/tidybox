@@ -42,6 +42,58 @@ HASH_WORKERS = min(4, max(2, os.cpu_count() or 2))
 _CASE_INSENSITIVE_FS = sys.platform in {"darwin", "win32"}
 _RULES_CACHE: dict[Path, tuple[int, dict[str, str]]] = {}
 
+IGNORED_TEMP_SUFFIXES = frozenset(
+    {".crdownload", ".part", ".download", ".opdownload", ".tmp", ".temp"}
+)
+
+
+def is_temporary_name(name: str) -> bool:
+    """Return True for active browser downloads, temp files, and Office ~$ lock files."""
+    lowered = name.lower()
+    if lowered.startswith("~$"):
+        return True
+    return Path(lowered).suffix in IGNORED_TEMP_SUFFIXES
+
+
+def _protected_exact_paths() -> set[Path]:
+    paths: set[Path] = {Path.home().resolve()}
+    if sys.platform == "win32":
+        system_drive = os.environ.get("SystemDrive", "C:")
+        for raw in (
+            f"{system_drive}\\",
+            f"{system_drive}\\Users",
+            f"{system_drive}\\Program Files",
+            f"{system_drive}\\Program Files (x86)",
+            f"{system_drive}\\ProgramData",
+        ):
+            paths.add(Path(raw).resolve())
+    else:
+        for raw in ("/", "/Applications", "/Library", "/Users", "/var", "/private", "/tmp"):
+            paths.add(Path(raw).resolve())
+    return paths
+
+
+def _protected_tree_roots() -> tuple[Path, ...]:
+    if sys.platform == "win32":
+        win_dir = os.environ.get("SystemRoot", "C:\\Windows")
+        return (Path(win_dir).resolve(),)
+    return tuple(Path(raw).resolve() for raw in ("/System", "/bin", "/sbin", "/usr", "/etc"))
+
+
+def validate_safe_directory(target_dir: Path) -> Path:
+    """Resolve target_dir and reject filesystem roots, raw home, and OS system directories."""
+    resolved = target_dir.resolve()
+    if resolved == resolved.parent or resolved in _protected_exact_paths():
+        raise ValueError(
+            f"Refusing to run on protected directory '{resolved}'. Choose a subfolder instead."
+        )
+    for sys_root in _protected_tree_roots():
+        if resolved == sys_root or resolved.is_relative_to(sys_root):
+            raise ValueError(
+                f"Refusing to run inside protected system directory '{resolved}'."
+            )
+    return resolved
+
 
 def parse_date_bound(value: str, is_end: bool = False) -> datetime:
     """Parse 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM' into a datetime bound."""
@@ -126,7 +178,7 @@ def _iter_candidate_files(
     top_roots: set[str],
     recursive: bool,
 ) -> list[tuple[Path, float]]:
-    """Collect candidate (file_path, mtime) pairs via os.scandir while pruning managed/hidden trees."""
+    """Collect candidate (file_path, mtime) pairs via os.scandir while pruning managed/hidden/temp trees."""
     candidates: list[tuple[Path, float]] = []
     stack: list[tuple[Path, bool]] = [(source, True)]
 
@@ -136,7 +188,7 @@ def _iter_candidate_files(
             with os.scandir(current_dir) as it:
                 for entry in it:
                     name = entry.name
-                    if name.startswith("."):
+                    if name.startswith(".") or is_temporary_name(name):
                         continue
                     try:
                         if entry.is_dir(follow_symlinks=False):
@@ -276,8 +328,8 @@ def organize_directory(
     recursive: bool = False,
 ) -> list[tuple[Path, Path, str]]:
     """Sort files into nested category folders, with optional recursion, date filters, and Month-Year grouping."""
-    source = target_dir.resolve()
-    dest_root = dest_dir.resolve() if dest_dir is not None else source
+    source = validate_safe_directory(target_dir)
+    dest_root = validate_safe_directory(dest_dir) if dest_dir is not None else source
     ext_map = load_extension_map(config_path)
     top_roots = {cat.split("/")[0] for cat in ext_map.values()} | {"Other", "_duplicates"}
 
@@ -317,10 +369,18 @@ def organize_directory(
         return planned
 
     moves: list[dict[str, str]] = []
-    for src, dst, _ in planned:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dst))
+    completed: list[tuple[Path, Path, str]] = []
+    for src, dst, category in planned:
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+        except (PermissionError, FileNotFoundError):
+            continue
         moves.append({"src": str(src), "dst": str(dst)})
+        completed.append((src, dst, category))
+
+    if not moves:
+        return completed
 
     log_path = source / LOG_FILENAME
     transactions = _read_transactions(log_path)
@@ -332,7 +392,7 @@ def organize_directory(
         }
     )
     _write_transactions(log_path, transactions)
-    return planned
+    return completed
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -474,7 +534,7 @@ def _store_cached_hashes(
 
 def find_duplicates(target_dir: Path, recursive: bool = True) -> dict[str, list[Path]]:
     """Identify exact duplicate files via size bucketing, SQLite-first partial/full hash cache, and parallel hashing."""
-    root = target_dir.resolve()
+    root = validate_safe_directory(target_dir)
     by_size: dict[int, list[tuple[Path, int]]] = defaultdict(list)
     stack: list[Path] = [root]
 
@@ -484,7 +544,7 @@ def find_duplicates(target_dir: Path, recursive: bool = True) -> dict[str, list[
             with os.scandir(current_dir) as it:
                 for entry in it:
                     name = entry.name
-                    if name.startswith("."):
+                    if name.startswith(".") or is_temporary_name(name):
                         continue
                     try:
                         if entry.is_dir(follow_symlinks=False):
@@ -622,7 +682,7 @@ def quarantine_duplicates(
     dry_run: bool = False,
 ) -> list[tuple[Path, Path]]:
     """Move duplicate copies (keeping the first path per hash) into _duplicates/."""
-    root = target_dir.resolve()
+    root = validate_safe_directory(target_dir)
     quarantine_dir = root / "_duplicates"
     planned: list[tuple[Path, Path]] = []
     claimed: set[Path] = set()
@@ -639,11 +699,23 @@ def quarantine_duplicates(
     if dry_run or not planned:
         return planned
 
-    quarantine_dir.mkdir(parents=True, exist_ok=True)
     moves: list[dict[str, str]] = []
+    completed: list[tuple[Path, Path]] = []
     for src, dst in planned:
-        shutil.move(str(src), str(dst))
+        try:
+            quarantine_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+        except (PermissionError, FileNotFoundError):
+            continue
         moves.append({"src": str(src), "dst": str(dst)})
+        completed.append((src, dst))
+
+    if not moves:
+        try:
+            quarantine_dir.rmdir()
+        except OSError:
+            pass
+        return completed
 
     log_path = root / LOG_FILENAME
     transactions = _read_transactions(log_path)
@@ -655,7 +727,7 @@ def quarantine_duplicates(
         }
     )
     _write_transactions(log_path, transactions)
-    return planned
+    return completed
 
 
 def undo_last_transaction(target_dir: Path) -> tuple[Optional[str], int]:

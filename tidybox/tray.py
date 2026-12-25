@@ -14,6 +14,7 @@ from tidybox.core import (
     _atomic_write_text,
     parse_date_bound,
     undo_last_transaction,
+    validate_safe_directory,
 )
 from tidybox.watcher import (
     DebouncedFolderWatcher,
@@ -284,6 +285,11 @@ def launch_tray(
             _current_source(),
         )
         if chosen and chosen.is_dir():
+            try:
+                chosen = validate_safe_directory(chosen)
+            except ValueError as exc:
+                _notify("tidybox - Protected Directory", str(exc))
+                return
             state["source_dir"] = str(chosen)
             _save_prefs(state)
             _sync_watcher()
@@ -298,6 +304,11 @@ def launch_tray(
             start,
         )
         if chosen and chosen.is_dir():
+            try:
+                chosen = validate_safe_directory(chosen)
+            except ValueError as exc:
+                _notify("tidybox - Protected Directory", str(exc))
+                return
             state["dest_dir"] = str(chosen)
             _save_prefs(state)
             icon.update_menu()
@@ -400,17 +411,21 @@ def launch_tray(
     def _on_check_now(icon: pystray.Icon) -> None:
         src = _current_source()
         dst = _current_dest()
-        with folder_watcher.suppressed():
-            status = run_watch_cycle(
-                src,
-                config_path=config_path,
-                dest_dir=dst,
-                dated=state["dated"],
-                date_by=state["date_by"],
-                file_from=state["file_from"],
-                file_to=state["file_to"],
-                recursive=state["recursive"],
-            )
+        try:
+            with folder_watcher.suppressed():
+                status = run_watch_cycle(
+                    src,
+                    config_path=config_path,
+                    dest_dir=dst,
+                    dated=state["dated"],
+                    date_by=state["date_by"],
+                    file_from=state["file_from"],
+                    file_to=state["file_to"],
+                    recursive=state["recursive"],
+                )
+        except ValueError as exc:
+            _notify("tidybox - Protected Directory", str(exc))
+            return
         if status == "empty":
             _notify("tidybox", f"No matching unorganized files found in '{_format_dir_path(str(src), src.name)}'.")
         elif status == "organized":
@@ -421,12 +436,16 @@ def launch_tray(
         from tidybox.core import find_duplicates, quarantine_duplicates
 
         src = _current_source()
-        with folder_watcher.suppressed():
-            dups = find_duplicates(src)
-            if not dups:
-                _notify("tidybox", f"No exact duplicates found in '{_format_dir_path(str(src), src.name)}'.")
-                return
-            moves = quarantine_duplicates(src, dups)
+        try:
+            with folder_watcher.suppressed():
+                dups = find_duplicates(src)
+                if not dups:
+                    _notify("tidybox", f"No exact duplicates found in '{_format_dir_path(str(src), src.name)}'.")
+                    return
+                moves = quarantine_duplicates(src, dups)
+        except ValueError as exc:
+            _notify("tidybox - Protected Directory", str(exc))
+            return
         _notify("tidybox", f"Moved {len(moves)} duplicate(s) into '{src.name}/_duplicates/'.")
 
     def _on_undo(icon: pystray.Icon) -> None:
@@ -565,6 +584,11 @@ def launch_tray(
                     _save_prefs(state)
                     _sync_watcher()
                     icon.update_menu()
+            except ValueError:
+                state["auto_watch"] = False
+                _save_prefs(state)
+                _sync_watcher()
+                icon.update_menu()
             finally:
                 dialog_lock.release()
 
